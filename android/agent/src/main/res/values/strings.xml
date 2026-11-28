@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HostPilot Agent</string>
+    <string name="a11y_label">HostPilot remote control</string>
+    <string name="a11y_description">Lets your IT team see this screen and control it (tap, swipe, type) during a remote support session, and wake and unlock the device when they ask. A notification with a Stop button shows whenever someone is viewing the screen. HostPilot does nothing with this permission outside those sessions.</string>
     <string name="admin_label">HostPilot remote lock</string>
     <string name="admin_description">Lets your IT team lock this device\'s screen remotely if it is lost. HostPilot cannot wipe the device or change your passcode.</string>
 </resources>

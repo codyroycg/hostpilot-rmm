@@ -6,6 +6,7 @@ import { queueJobs } from './jobs.js';
 
 const sessions = new Map();
 const HOST_CONNECT_TIMEOUT = 60_000;
+const PHONE_CONNECT_TIMEOUT = 150_000; // phones only fetch commands every check-in while the screen is off
 
 export function createRemoteSession(agent, user) {
   const id = randHex(16);
@@ -19,10 +20,18 @@ export function createRemoteSession(agent, user) {
     body: JSON.stringify({ session: id, token: s.hostToken }), timeout: 60, createdBy: user.username,
   });
   audit(user.username, 'remote.start', agent.hostname);
+  const phone = agent.platform === 'android';
   s.timer = setTimeout(() => {
-    if (!s.host) end(s, "The device didn't start a remote session. Check that it's online and someone (or the login screen) is on the console.");
-  }, HOST_CONNECT_TIMEOUT);
+    if (!s.host) end(s, phone ? "The phone didn't start the session. Check that it's online and that Remote control is turned on in the HostPilot Agent app."
+      : "The device didn't start a remote session. Check that it's online and someone (or the login screen) is on the console.");
+  }, phone ? PHONE_CONNECT_TIMEOUT : HOST_CONNECT_TIMEOUT);
   return { session: id, token: s.viewerToken };
+}
+
+/** The device reported that it can't start the session (e.g. a phone with Remote control turned off). */
+export function failRemoteSession(id, message) {
+  const s = sessions.get(String(id || ''));
+  if (s && !s.host) end(s, message || 'The device could not start the remote session.');
 }
 
 function status(s, state, message = '') {

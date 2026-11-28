@@ -24,6 +24,17 @@ for (let i = 0; i < 26; i++) VK[`Key${String.fromCharCode(65 + i)}`] = 65 + i;
 for (let i = 0; i < 10; i++) { VK[`Digit${i}`] = 48 + i; VK[`Numpad${i}`] = 96 + i; }
 for (let i = 1; i <= 24; i++) VK[`F${i}`] = 111 + i;
 
+// Android: the phone's own buttons instead of Windows key combinations. Click = tap, drag = swipe,
+// right-click = Back, wheel = scroll; typed text goes into the focused field (or the lock screen's PIN pad).
+function phoneMode() {
+  document.body.classList.add('remote-phone');
+  $('#r-keys').innerHTML = [['', 'Phone buttons…'], ['nav:back', '◀ Back'], ['nav:home', '● Home'], ['nav:recents', '▮▮ Recent apps'],
+    ['nav:notifications', 'Notifications'], ['nav:quicksettings', 'Quick settings'], ['nav:wake', 'Wake the screen'], ['nav:unlock', 'Swipe the lock screen away'],
+    ['nav:lock', 'Lock the screen'], ['nav:power', 'Power menu']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+  $('#r-keys').title = 'Phone buttons';
+  document.querySelector('label[for="r-type-text"]').textContent = 'Text to type into the field selected on the phone (on the lock screen: the PIN)';
+}
+
 function setStatus(text, cls = 'info', overlayText = null) {
   const b = $('#r-status');
   b.textContent = text;
@@ -39,6 +50,7 @@ async function start() {
   try {
     const a = await fetch(`/api/agents/${encodeURIComponent(agentId)}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status === 401 ? 'Please sign in to HostPilot first.' : 'Device not found.'))));
     $('#r-host').textContent = a.hostname;
+    if (a.platform === 'android') phoneMode();
     document.title = `${a.hostname} · Remote control`;
     if (!a.online) setStatus('offline', 'warn', 'This device appears to be offline. Trying anyway…');
     const r = await fetch(`/api/agents/${encodeURIComponent(agentId)}/remote`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -341,6 +353,7 @@ $('#r-quality').addEventListener('change', (e) => {
   canvas.focus();
 });
 $('#r-keys').addEventListener('change', (e) => {
+  if (e.target.value.startsWith('nav:')) { send(`nav ${e.target.value.slice(4)}`); e.target.value = ''; canvas.focus(); return; }
   const keys = e.target.value.split(',').filter(Boolean).map(Number);
   keys.forEach((k) => send(`kd ${k}`));
   [...keys].reverse().forEach((k) => send(`ku ${k}`));

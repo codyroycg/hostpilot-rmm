@@ -176,6 +176,8 @@ final class Inventory {
         PowerManager pm = c.getSystemService(PowerManager.class);
         p.put("battery_unrestricted", pm.isIgnoringBatteryOptimizations(c.getPackageName()));
         p.put("lock", dpm.isAdminActive(new ComponentName(c, AdminReceiver.class)));
+        p.put("remote", RemoteService.isEnabled(c));
+        p.put("screen_view", Build.VERSION.SDK_INT >= 30); // screenshots from the accessibility service
         m.put("agent", p);
 
         try {

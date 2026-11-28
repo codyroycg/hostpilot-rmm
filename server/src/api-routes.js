@@ -460,7 +460,7 @@ route('DELETE', '/api/agents/:id', (ctx) => {
 route('POST', '/api/agents/:id/remote', (ctx) => {
   const u = need(ctx, 'tech');
   const a = loadAgent(ctx.params.id);
-  if (a.platform !== 'windows') throw new HttpError(400, 'Remote control is available for Windows devices');
+  if (!['windows', 'android'].includes(a.platform)) throw new HttpError(400, 'Remote control is available for Windows and Android devices');
   return createRemoteSession({ id: a.id, hostname: a.hostname, platform: a.platform }, u);
 });
 

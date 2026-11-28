@@ -19,6 +19,7 @@ import { agentRoles, roleServices } from './roles.js';
 import { receiveShot } from './screenshots.js';
 import { monitorServicesFor } from './monitors.js';
 import { stampApk } from './apk-config.js';
+import { failRemoteSession } from './remote.js';
 
 const AGENT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agents');
 
@@ -309,7 +310,7 @@ route('GET', '/api/agent/poll', async (ctx) => {
 route('POST', '/api/agent/result', (ctx) => {
   const a = authAgent(ctx);
   const b = ctx.body;
-  const job = get('SELECT id, agent_id, status FROM jobs WHERE id=?', String(b.job_id || ''));
+  const job = get('SELECT id, agent_id, status, shell, body FROM jobs WHERE id=?', String(b.job_id || ''));
   if (!job || job.agent_id !== a.id) throw new HttpError(404, 'Unknown job');
   if (job.status === 'cancelled') return { ok: true };
   const stdout = truncate(b.stdout_b64 != null ? b64(b.stdout_b64) : b.stdout);
@@ -319,6 +320,10 @@ route('POST', '/api/agent/result', (ctx) => {
   run('UPDATE jobs SET status=?, exit_code=?, stdout=?, stderr=?, finished_at=? WHERE id=?',
     status, code, stdout, stderr, Date.now(), job.id);
   onJobFinished(job.id);
+  // a phone that can't start remote control says so right away instead of the viewer waiting for a timeout
+  if (job.shell === '_remote' && status !== 'success') {
+    try { failRemoteSession(JSON.parse(job.body).session, stderr || stdout); } catch { /* not a session body */ }
+  }
   return { ok: true };
 });
 

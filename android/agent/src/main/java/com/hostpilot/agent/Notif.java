@@ -19,6 +19,7 @@ final class Notif {
     static final int ID_RING = 2;
     static final int ID_UPDATE = 3;
     static final int ID_REMOVED = 4;
+    static final int ID_REMOTE = 5;
     private static int nextMessageId = 100;
 
     static void ensureChannels(Context c) {
@@ -85,6 +86,24 @@ final class Notif {
                 .addAction(new Notification.Action.Builder(null, "Stop", stop).build())
                 .build();
         c.getSystemService(NotificationManager.class).notify(ID_RING, n);
+    }
+
+    /** Shown for as long as a technician is viewing / controlling the screen. */
+    static void remoteActive(Context c) {
+        ensureChannels(c);
+        PendingIntent stop = PendingIntent.getBroadcast(c, 4, new Intent(c, ActionReceiver.class).setAction(ActionReceiver.STOP_REMOTE),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification n = new Notification.Builder(c, CH_ALERTS)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("Your IT team is viewing this screen")
+                .setContentText("They can see and control it. Tap Stop to end the session.")
+                .setCategory(Notification.CATEGORY_STATUS)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .addAction(new Notification.Action.Builder(null, "Stop", stop).build())
+                .setContentIntent(openApp(c))
+                .build();
+        c.getSystemService(NotificationManager.class).notify(ID_REMOTE, n);
     }
 
     static void cancel(Context c, int id) {

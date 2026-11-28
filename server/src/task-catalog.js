@@ -243,7 +243,7 @@ export const TASKS = {
 };
 
 // Android has no shell: its tasks are commands the agent app runs itself (job shell "_android", body JSON).
-const ANDROID_ONLY = new Set(['android.ring', 'android.lock', 'android.message', 'android.locate']);
+const ANDROID_ONLY = new Set(['android.ring', 'android.lock', 'android.message', 'android.locate', 'android.unlock']);
 Object.assign(TASKS, {
   'android.ring': {
     title: (a) => `Ring for ${a.seconds} s`, timeout: 60,
@@ -259,13 +259,23 @@ Object.assign(TASKS, {
     args: (a) => ({ title: noCtl(a.title, 100, 'Title'), text: need(S(a.text, 1000).replace(/\r/g, '').trim(), 'Message') }),
   },
   'android.locate': { title: () => 'Locate', timeout: 150, args: () => ({}) },
+  // wake the screen and dismiss the lock screen; with a PIN/password, also type it (never stored: masked in history)
+  'android.unlock': {
+    title: (a) => (a.pin ? 'Unlock with PIN' : 'Wake and unlock'), timeout: 90, secret: ['pin'],
+    args: (a) => {
+      const pin = S(a.pin, 65);
+      if (pin.length > 64 || /[\x00-\x1f]/.test(pin)) throw new HttpError(400, 'The PIN or password is too long or has invalid characters');
+      return { pin };
+    },
+  },
 });
 
 function androidTask(task, def, rawArgs) {
   const args = def.args(rawArgs || {}, 'android');
   const cmd = task.slice('android.'.length);
-  const body = JSON.stringify({ cmd, args: cmd === 'ring' ? { seconds: Number(args.seconds) } : args });
-  return { shell: '_android', body, displayBody: body, name: def.title(args), timeout: def.timeout, args };
+  const payload = (a) => JSON.stringify({ cmd, args: cmd === 'ring' ? { seconds: Number(a.seconds) } : a });
+  const masked = Object.fromEntries(Object.entries(args).map(([k, v]) => [k, (def.secret || []).includes(k) && v ? '********' : v]));
+  return { shell: '_android', body: payload(args), displayBody: payload(masked), name: def.title(args), timeout: def.timeout, args };
 }
 
 export function getTask(task, { allowInternal = false } = {}) {

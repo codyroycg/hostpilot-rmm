@@ -1376,7 +1376,7 @@ async function pageAndroid(view, a, tab) {
     <div class="page-head"><div>
       <h1>${statusDot(a)}${esc(a.hostname)} <span class="obj-id">${esc(a.id)}</span></h1>
       <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}</div></div>
-      <div class="row">${tech ? `${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
+      <div class="row">${tech ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener" title="See and control the screen (needs Remote control turned on in the app on the phone)">Remote control</a>${cmd('unlock', '🔓 Unlock', 'Wake the screen and unlock it, typing the PIN if you give it')}${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
     ${a.online ? '' : `<div class="card small" style="margin-bottom:12px;border-color:var(--warn)">The device hasn't checked in for ${fmtAgo(a.last_seen).replace(/ ago$/, '')}. Commands wait and run when it's back online. Phones check in less often while asleep.</div>`}
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
@@ -1426,6 +1426,7 @@ async function androidOverview(el, a) {
       ${perm(p.battery_unrestricted, 'Stay connected', 'Battery unrestricted, so it checks in while the screen is off')}
       ${perm(p.notifications, 'Notifications', 'Needed for Send message and the Ring alert')}
       ${perm(p.location && p.background_location, 'Location (all the time)', p.location && !p.background_location ? 'Only while the app is open: Locate fails in the background' : 'Needed for Locate')}
+      ${perm(p.remote, 'Remote control & unlock', p.screen_view === false ? 'Accessibility service. Needed for Remote control and Unlock (seeing the screen needs Android 11+)' : 'Accessibility service. Needed for Remote control and Unlock')}
       ${perm(p.lock, 'Remote lock', 'Device admin, needed for Lock')}
     </tbody></table><div class="small muted" style="margin-top:8px">The user turns these on in the HostPilot Agent app on the device.</div></div>
     <div class="card" id="ov-assign"><h3>Contact, roles & patching</h3><div class="muted small">Loading…</div></div>
@@ -1469,21 +1470,33 @@ async function androidCommand(a, cmd) {
       <div class="field"><label>Message to show after locking <span class="muted">(optional)</span></label><input name="message" type="text" maxlength="300" placeholder="e.g. This phone was reported lost. Call 555-0100."></div></form>`,
     { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn danger" form="al-form">Lock now</button>' });
     $('#al-form', m).addEventListener('submit', guard(async (e) => { e.preventDefault(); await send('android.lock', { message: new FormData(e.target).get('message') }, 'Lock'); }));
+  } else if (cmd === 'unlock') {
+    const noRemote = a.mobile?.agent?.remote === false;
+    const m = openModal(`Unlock ${esc(a.hostname)}`, `<form id="au-form"><p>Wakes the screen and swipes the lock screen away. If the device has a PIN or password, enter it here and the agent types it in. It isn't saved anywhere and is masked in the command history.</p>
+      ${noRemote ? '<p class="small" style="color:var(--warn)">Remote control isn\'t turned on in the app on this device, so this will fail until the user allows it.</p>' : ''}
+      <div class="field"><label>PIN or password <span class="muted">(optional)</span></label><input name="pin" type="password" maxlength="64" autocomplete="off" autofocus></div>
+      <p class="small muted">Pattern locks can't be typed: use <strong>Remote control</strong> to draw it, or ask the user. After several wrong tries Android makes everyone wait before trying again.</p></form>`,
+    { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" form="au-form">Unlock</button>' });
+    $('#au-form', m).addEventListener('submit', guard(async (e) => {
+      e.preventDefault();
+      const j = await send('android.unlock', { pin: new FormData(e.target).get('pin') || '' }, 'Unlock');
+      watchJob(j.id, a, 'Unlock');
+    }));
   } else if (cmd === 'locate') {
     await send('android.locate', {}, 'Locate');
   }
 }
 
 /** Follows a queued command and opens its result when it finishes (Locate shows the position). */
-function watchJob(id, a) {
+function watchJob(id, a, what = 'Locate') {
   let n = 0;
   const t = setInterval(guard(async () => {
     const j = await api('GET', `/api/jobs/${id}`).catch(() => null);
     if (++n > 60 || !j || ['success', 'failed', 'timeout', 'cancelled'].includes(j.status)) {
       clearInterval(t);
       if (!j || !['success', 'failed', 'timeout'].includes(j.status)) return;
-      if (j.status === 'success') toast(`${a.hostname} located`);
-      else toast(`Locate failed: ${(j.stderr || j.stdout || j.status).split('\n')[0]}`, 'error');
+      if (j.status === 'success') toast(what === 'Locate' ? `${a.hostname} located` : `${what}: ${(j.stdout || 'done').split('\n')[0]}`);
+      else toast(`${what} failed: ${(j.stderr || j.stdout || j.status).split('\n')[0]}`, 'error');
       if (location.hash.startsWith(`#/devices/${a.id}`)) router();
     }
   }), 3000);

@@ -205,6 +205,9 @@ public class AgentService extends Service {
             case "_android":
                 res = Commands.run(this, job.optString("body"));
                 break;
+            case "_remote":
+                res = RemoteSession.startFromJob(this, job.optString("body"));
+                break;
             case "_update":
                 long offered = Prefs.offeredVersion(this);
                 if (offered > BuildConfig.VERSION_CODE) {

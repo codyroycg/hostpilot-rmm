@@ -61,6 +61,13 @@ final class Commands {
             case "lock": return lock(c, a.optString("message", ""));
             case "message": return message(c, a.optString("title", "Message from IT"), a.optString("text", ""));
             case "locate": return locate(c);
+            case "unlock": {
+                RemoteService svc = RemoteService.instance;
+                if (svc == null) {
+                    return Result.fail("Unlock needs Remote control turned on. On the device, open HostPilot Agent and tap \"Allow\" next to Remote control & unlock.");
+                }
+                return svc.unlock(a.optString("pin", ""));
+            }
             default: return Result.fail("This agent doesn't know the command \"" + j.optString("cmd") + "\". Update the HostPilot Agent app.");
         }
     }

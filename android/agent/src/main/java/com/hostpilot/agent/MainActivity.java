@@ -239,6 +239,13 @@ public class MainActivity extends Activity {
                         @Override public void run() { requestPermissions(new String[] { Manifest.permission.ACCESS_BACKGROUND_LOCATION }, REQ_BG_LOCATION); }
                     });
         }
+        perm(perms, "Remote control & unlock", (Build.VERSION.SDK_INT >= 30 ? "Lets your IT team see and control the screen during a support session (you'll see a notification with a Stop button), "
+                        : "Lets your IT team control the screen during a support session, ")
+                        + "and wake and unlock the device when they ask. In Settings, open Installed apps (or Downloaded apps) → HostPilot remote control → turn it on."
+                        + (Build.VERSION.SDK_INT >= 33 ? " If Android says the setting is restricted: Settings → Apps → HostPilot Agent → ⋮ → Allow restricted settings, then try again." : ""),
+                RemoteService.isEnabled(this), new Runnable() {
+                    @Override public void run() { open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+                });
         final ComponentName admin = new ComponentName(this, AdminReceiver.class);
         perm(perms, "Remote lock", "Lets your IT team lock the screen if the device is lost. It can't wipe the device or change your passcode.",
                 getSystemService(DevicePolicyManager.class).isAdminActive(admin), new Runnable() {

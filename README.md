@@ -99,7 +99,7 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
 - **Warranty tracking** (Warranty page and device Overview): purchase date, warranty end date and a note per device, with expired / ending soon / covered / unknown tiles, a **Look up** link to the manufacturer's warranty page for the serial number (Dell, Lenovo, HP, Apple, Microsoft, ASUS, Acer), CSV import (by serial number or hostname) and CSV export. An alert is raised N days before a warranty ends (Settings).
 - **API keys** (user menu → API keys): personal keys for scripts and integrations, `Authorization: Bearer hpk_…`, limited to a role you pick (viewer, tech or admin, never more than your own), with optional expiry and last-used time. Every console action is available through the REST API, for example `GET /api/agents`, `POST /api/tickets`, `POST /api/agents/{id}/task`, `GET /api/alerts`.
 - **Android app for technicians**: the full console in an app (Android 8+), with push-style notifications for new alerts and end-user chat messages, file downloads to the phone's Downloads folder, and uploads from the phone. Download it from the user menu → **Technician app for Android**. See [Android app](#android-app).
-- **Android phones and tablets as managed devices** (Android 8+): the client page's **Android agent (.apk)** link downloads an agent with the server and token built in, so it enrolls itself when opened. The device page shows model, Android version and security patch age, battery level / health / temperature, storage, memory, screen lock, encryption, developer options, USB debugging, root, carrier, network and installed apps, with **Ring** (loud, even on silent), **Locate** (map link), **Lock** and **Send message** buttons. See [Android agent](#android-agent).
+- **Android phones and tablets as managed devices** (Android 8+): the client page's **Android agent (.apk)** link downloads an agent with the server and token built in, so it enrolls itself when opened. The device page shows model, Android version and security patch age, battery level / health / temperature, storage, memory, screen lock, encryption, developer options, USB debugging, root, carrier, network and installed apps, with **Remote control** (see and control the screen), **Unlock**, **Ring** (loud, even on silent), **Locate** (map link), **Lock** and **Send message** buttons. See [Android agent](#android-agent).
 
 ## Quick start
 
@@ -247,6 +247,8 @@ To install it from your server: user menu → **Technician app for Android** →
 - **Locate**: asks for a fresh position (falls back to the last known one) and shows it on the device page with map links.
 - **Lock**: locks the screen now, with an optional message. It uses device admin with only the "force lock" policy, so HostPilot can't wipe the phone or change its passcode.
 - **Send message**: shows a notification.
+- **Remote control** (Android 11+ to see the screen): the same viewer as for Windows. You see the screen at about 3 frames a second. Click = tap, hold = long press, drag = swipe, right-click = Back, the mouse wheel scrolls, and typed text goes into the selected field. The **Phone buttons** menu has Back, Home, Recent apps, Notifications, Quick settings, Wake, Lock and the power menu. The phone keeps its screen on and shows *Your IT team is viewing this screen* with a **Stop** button for the whole session. If Remote control is off on the phone, the viewer says so right away.
+- **Unlock**: wakes the screen and swipes the lock screen away. If you type the PIN or password in the Unlock dialog, the agent enters it on the lock screen's keypad or password field. The PIN is masked in the command history and not stored. A pattern lock can't be typed: draw it with Remote control. After several wrong tries Android makes everyone wait.
 - **Offer update** (device Settings tab, or **Update agent** for several devices): Android only installs apps when the user confirms, so the agent shows an "update available" notification that downloads the new APK from your server. Agents also show it by themselves when the server has a newer build.
 - **Uninstall agent**: the device forgets its credentials, gives up remote lock and shows a notification to uninstall the app.
 
@@ -260,10 +262,13 @@ After enrolling, the app lists the permissions each feature needs, each with an 
 | Notifications | Send message, the Ring alert, update offers |
 | Location, set to **Allow all the time** | Locate |
 | Remote lock (device admin) | Lock |
+| Remote control & unlock (an Accessibility service: Settings → Accessibility → HostPilot remote control) | Remote control, Unlock |
 
 The agent runs as a foreground service with a small "Managed by your IT team" notification, which Android requires. It restarts after a reboot or an app update. While the phone sleeps, Android lets it check in less often, so phones count as online for 20 minutes after their last check-in (computers: 3 minutes). An offline alert only fires after an hour, as a warning instead of critical.
 
-Phones don't get scripts, the terminal, files, remote control, patching or the live chart. The server refuses those for Android devices.
+Phones don't get scripts, the terminal, files, patching or the live chart. The server refuses those for Android devices.
+
+About Remote control & unlock: Android only lets an app see and control the screen through an Accessibility service, which the phone's user has to turn on once. Android shows its own warning that the app gets full control. On Android 13 and newer, apps installed from a download are blocked from this until the user allows it: **Settings → Apps → HostPilot Agent → ⋮ → Allow restricted settings**, then turn it on in Accessibility. Seeing the screen uses the service's screenshot feature (Android 11+), so no prompt is needed for each session. Screens that apps mark as private, such as banking apps, show as black. Phones fetch commands about once a minute while the screen is off, so a session can take up to a minute (or longer if the phone is in deep sleep) to start.
 
 ### Building the APKs
 
