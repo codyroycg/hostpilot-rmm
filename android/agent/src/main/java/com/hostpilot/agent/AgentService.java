@@ -108,7 +108,7 @@ public class AgentService extends Service {
         try { host = new URI(host).getHost(); } catch (Exception ignored) { }
         String err = Prefs.lastError(this);
         long ok = Prefs.lastOk(this);
-        if (err != null) return "Can't reach " + host + ": " + err;
+        if (err != null) return (err.startsWith("Server error") ? host + ": " : "Can't reach " + host + ": ") + err;
         if (ok > 0) return "Connected to " + host + " · last check-in " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(ok));
         return "Connecting to " + host + "…";
     }
@@ -160,9 +160,16 @@ public class AgentService extends Service {
 
     /** One check-in: report status, then fetch and run commands. Returns true to check in again right away. */
     private boolean cycle() throws IOException, JSONException {
-        JSONObject r = Net.call(this, "POST", "/api/agent/checkin", Inventory.checkin(this), 30000);
-        int interval = Math.max(15, Math.min(3600, r.optInt("checkin_seconds", 60)));
-        Prefs.ok(this, interval);
+        String checkinError = null;
+        try {
+            JSONObject r = Net.call(this, "POST", "/api/agent/checkin", Inventory.checkin(this), 30000);
+            int interval = Math.max(15, Math.min(3600, r.optInt("checkin_seconds", 60)));
+            Prefs.ok(this, interval);
+        } catch (Net.HttpError e) {
+            // the server answered but couldn't take the status report: still fetch commands so Ring, Lock… keep working
+            if (e.code == 401 || e.code < 500) throw e;
+            checkinError = "Server error during check-in (" + e.getMessage() + ")";
+        }
         boolean interactive = getSystemService(PowerManager.class).isInteractive();
         boolean again = false;
         for (int round = 0; round < 5 && running; round++) {
@@ -178,6 +185,7 @@ public class AgentService extends Service {
                 if (!Prefs.enrolled(this)) return false;
             }
         }
+        if (checkinError != null) Prefs.error(this, checkinError);
         return again;
     }
 

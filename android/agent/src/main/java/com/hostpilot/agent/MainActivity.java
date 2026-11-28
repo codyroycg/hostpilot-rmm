@@ -175,7 +175,8 @@ public class MainActivity extends Activity {
         root.addView(card);
         String err = Prefs.lastError(this);
         long ok = Prefs.lastOk(this);
-        TextView state = text(err != null ? "● Can't reach the server" : ok > 0 ? "● Connected" : "● Connecting…", 18,
+        boolean serverErr = err != null && (err.startsWith("Server error") || err.contains("server error") || err.startsWith("HTTP 5"));
+        TextView state = text(serverErr ? "● Connected, but the server reported an error" : err != null ? "● Can't reach the server" : ok > 0 ? "● Connected" : "● Connecting…", 18,
                 err != null ? R.color.bad : ok > 0 ? R.color.ok : R.color.warn);
         state.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(state);

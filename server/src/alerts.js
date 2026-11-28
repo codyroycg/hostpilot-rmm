@@ -49,7 +49,7 @@ export function evaluateThresholds(agent, disks) {
     (SELECT cpu, mem FROM metrics WHERE agent_id=? ORDER BY ts DESC LIMIT 3)`, agent.id);
   if (recent && recent.n >= 3) {
     for (const [type, val, th] of [['cpu', recent.cpu, s.cpu_threshold], ['memory', recent.mem, s.mem_threshold]]) {
-      if (!th) continue;
+      if (!th || val == null) continue; // no readings (Android can't report CPU use)
       if (val >= th) openAlert(agent, type, 'warning', `${type === 'cpu' ? 'CPU' : 'Memory'} usage sustained at ${val.toFixed(0)}% (threshold ${th}%)`);
       else if (val < th - 5) resolveAlert(agent, type, `${type} usage back to ${val.toFixed(0)}%`);
     }
