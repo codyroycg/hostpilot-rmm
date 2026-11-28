@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The usual build is android/build-apks.ps1 (no Gradle needed). This file lets Android Studio open and build it too.
+def buildNumber = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+def keystorePath = System.getenv('HOSTPILOT_KEYSTORE')
+
+android {
+    namespace 'com.hostpilot.agent'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.hostpilot.agent'
+        minSdk 26
+        targetSdk 34
+        versionCode buildNumber
+        versionName "1.0.${buildNumber}"
+    }
+
+    signingConfigs {
+        release {
+            if (keystorePath) {
+                storeFile file(keystorePath)
+                storePassword System.getenv('HOSTPILOT_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('HOSTPILOT_KEY_ALIAS') ?: 'hostpilot'
+                keyPassword System.getenv('HOSTPILOT_KEY_PASSWORD') ?: System.getenv('HOSTPILOT_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig keystorePath ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}

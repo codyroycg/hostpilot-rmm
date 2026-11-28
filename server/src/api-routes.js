@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import { route, clientIp, publicUrl } from './router.js';
 import { all, get, run, tx, getSettings, saveSettings, audit, SETTING_DEFAULTS } from './db.js';
-import { HttpError, randHex, sha256, hashPassword, verifyPassword, SHELLS, clampInt } from './util.js';
+import { HttpError, randHex, sha256, hashPassword, verifyPassword, SHELLS, clampInt, onlineWindow } from './util.js';
 import { queueJobs, isPolling, waitForJob } from './jobs.js';
-import { AGENT_VERSIONS } from './agent-routes.js';
+import { AGENT_VERSIONS, ANDROID_AGENT } from './agent-routes.js';
 import { createRemoteSession } from './remote.js';
 import { createTerminalSession } from './terminal.js';
 import { startLive, readLive } from './live.js';
@@ -25,7 +25,6 @@ import { createTransfer, getTransfer, receiveInto, sendFile, removeTransfer } fr
 const SESSION_COOKIE = 'hp_session';
 const SESSION_TTL = 12 * 3600 * 1000;
 const ROLE_RANK = { viewer: 1, tech: 2, admin: 3 };
-const ONLINE_WINDOW = 3 * 60 * 1000;
 
 // ---------- auth helpers ----------
 
@@ -140,18 +139,19 @@ route('POST', '/api/me/password', (ctx) => {
 function presentAgent(a) {
   const disks = a.disks ? JSON.parse(a.disks) : [];
   const diskMax = disks.reduce((m, d) => (d.total > 0 ? Math.max(m, ((d.total - d.free) / d.total) * 100) : m), 0);
-  const { secret_hash, net_rx_total, net_tx_total, net_ts, chat_token, ...rest } = a;
+  const { secret_hash, net_rx_total, net_tx_total, net_ts, chat_token, mobile, ...rest } = a;
   const json = (v, d) => { try { return v ? JSON.parse(v) : d; } catch { return d; } };
   return {
     ...rest,
     core_load: json(a.core_load, null),
     services: json(a.services, []),
-    device_class: a.device_class || (a.platform === 'linux' || /server/i.test(a.os_name || '') ? 'server' : 'desktop'),
+    mobile: json(mobile, null),
+    device_class: a.device_class || (a.platform === 'android' ? 'phone' : a.platform === 'linux' || /server/i.test(a.os_name || '') ? 'server' : 'desktop'),
     net_ifaces: a.net_ifaces ? JSON.parse(a.net_ifaces) : null,
     ip_addrs: a.ip_addrs ? JSON.parse(a.ip_addrs) : [],
     disks,
     disk_pct: disks.length ? Math.round(diskMax * 10) / 10 : null,
-    online: isPolling(a.id) || (a.last_seen && Date.now() - a.last_seen < ONLINE_WINDOW),
+    online: isPolling(a.id) || (a.last_seen && Date.now() - a.last_seen < onlineWindow(a)),
     maintenance: !!a.maintenance,
     update_pending: a.agent_version && AGENT_VERSIONS[a.platform] && a.agent_version !== AGENT_VERSIONS[a.platform],
     roles: json(a.roles, []).map((r) => ({ ...r, label: PACKS[r.id]?.label || r.id })),
@@ -216,7 +216,7 @@ route('GET', '/api/dashboard', (ctx) => {
 
   // operating systems
   const osCounts = new Map();
-  for (const a of agents) { const k = a.os_name || ({ windows: 'Windows', linux: 'Linux', macos: 'macOS' }[a.platform] || a.platform); osCounts.set(k, (osCounts.get(k) || 0) + 1); }
+  for (const a of agents) { const k = a.os_name || ({ windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android' }[a.platform] || a.platform); osCounts.set(k, (osCounts.get(k) || 0) + 1); }
 
   // servers vs workstations (Windows Server editions and Linux hosts count as servers)
   const worst = new Map(all(`SELECT agent_id, MAX(CASE WHEN severity='critical' THEN 2 ELSE 1 END) AS lvl FROM alerts
@@ -248,7 +248,7 @@ route('GET', '/api/dashboard', (ctx) => {
     totals: {
       devices: agents.length, online: online.length, offline: agents.length - online.length,
       maintenance: count(agents, (a) => a.maintenance), with_alerts: count(agents, (a) => a.open_alerts > 0),
-      windows: count(agents, (a) => a.platform === 'windows'), linux: count(agents, (a) => a.platform === 'linux'), macos: count(agents, (a) => a.platform === 'macos'),
+      windows: count(agents, (a) => a.platform === 'windows'), linux: count(agents, (a) => a.platform === 'linux'), macos: count(agents, (a) => a.platform === 'macos'), android: count(agents, (a) => a.platform === 'android'),
       clients: clients.length, unassigned,
       open_alerts: alertRows.length, critical_alerts: count(alertRows, (a) => a.severity === 'critical'),
       users: get('SELECT COUNT(*) AS n FROM users').n, scripts: get('SELECT COUNT(*) AS n FROM scripts').n,
@@ -280,7 +280,8 @@ route('GET', '/api/dashboard', (ctx) => {
     agents: { current: agents.length - outdated.length, outdated: outdated.length, offline: count(agents, (a) => !a.online) },
     servers, workstations,
     net_devices: all('SELECT type, COUNT(*) AS n, SUM(online) AS online FROM net_devices GROUP BY type'),
-    device_classes: ['desktop', 'laptop', 'server', 'vm'].map((c) => ({ class: c, n: count(agents, (a) => a.device_class === c), online: count(agents, (a) => a.device_class === c && a.online) })),
+    device_classes: ['desktop', 'laptop', 'server', 'vm', 'phone', 'tablet'].map((c) => ({ class: c, n: count(agents, (a) => a.device_class === c), online: count(agents, (a) => a.device_class === c && a.online) }))
+      .filter((c) => c.n || !['phone', 'tablet'].includes(c.class)), // phones/tablets only once there are some
     compliance: (() => {
       const pols = all('SELECT * FROM policies WHERE enabled=1');
       const s = { policies: pols.length, compliant: 0, non_compliant: 0, not_checked: 0 };
@@ -319,9 +320,9 @@ route('GET', '/api/clients', (ctx) => {
   need(ctx);
   const rows = all(`SELECT c.*, (SELECT COUNT(*) FROM agents a WHERE a.client_id=c.id) AS device_count
                     FROM clients c ORDER BY c.name COLLATE NOCASE`);
-  const online = all('SELECT client_id, last_seen, id FROM agents');
+  const online = all('SELECT client_id, last_seen, id, platform FROM agents');
   for (const c of rows) {
-    c.online_count = online.filter((a) => a.client_id === c.id && (isPolling(a.id) || Date.now() - a.last_seen < ONLINE_WINDOW)).length;
+    c.online_count = online.filter((a) => a.client_id === c.id && (isPolling(a.id) || Date.now() - a.last_seen < onlineWindow(a))).length;
   }
   return rows;
 });
@@ -344,6 +345,7 @@ route('GET', '/api/clients/:id', (ctx) => {
   c.tokens = ROLE_RANK[ctx.user.role] >= ROLE_RANK.tech
     ? all('SELECT * FROM enroll_tokens WHERE client_id=? ORDER BY created_at DESC', c.id) : [];
   c.server_url = publicUrl(ctx.req);
+  c.android_agent = ANDROID_AGENT.available;
   c.contacts = all('SELECT * FROM contacts WHERE client_id=? ORDER BY name COLLATE NOCASE', c.id).map(pubContact);
   return c;
 });
@@ -780,7 +782,7 @@ function jobView(id) {
   return j;
 }
 
-const isOnline = (a) => isPolling(a.id) || (a.last_seen && Date.now() - a.last_seen < ONLINE_WINDOW);
+const isOnline = (a) => isPolling(a.id) || (a.last_seen && Date.now() - a.last_seen < onlineWindow(a));
 
 async function runTask(u, a, task, args, { wait = true, allowInternal = false } = {}) {
   const def = getTask(task, { allowInternal });
@@ -790,7 +792,7 @@ async function runTask(u, a, task, args, { wait = true, allowInternal = false } 
     agents: [a], name: task, task, timeout: def.timeout, createdBy: u.username,
     build: (ag) => { const b = buildTask(task, ag.platform, args, { allowInternal }); if (b) title = b.name; return b; },
   });
-  if (!r.created) throw new HttpError(400, `This action isn't available on ${{ windows: 'Windows', linux: 'Linux', macos: 'macOS' }[a.platform] || a.platform}`);
+  if (!r.created) throw new HttpError(400, `This action isn't available on ${{ windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android' }[a.platform] || a.platform}`);
   const jobId = r.jobs[0].id;
   if (!/^(files\.list|users\.list|software\.search)$/.test(task)) audit(u.username, `task.${task}`, `${a.hostname}: ${title}`);
   if (wait && def.wait) await waitForJob(jobId, def.wait * 1000);

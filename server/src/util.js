@@ -37,7 +37,10 @@ export const SHELLS = {
   zsh: ['macos', 'linux'],
   python: ['windows', 'linux', 'macos'],
 };
-export const PLATFORMS = ['windows', 'linux', 'macos'];
+export const PLATFORMS = ['windows', 'linux', 'macos', 'android'];
+
+/** How long after its last check-in a device still counts as online. Phones doze and check in less often while asleep. */
+export const onlineWindow = (a) => (a && a.platform === 'android' ? 20 : 3) * 60 * 1000;
 
 export function shellSupported(shell, platform) {
   return (SHELLS[shell] || []).includes(platform);

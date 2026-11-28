@@ -98,7 +98,8 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
 - **Password vault**: usernames, passwords, URLs and notes per client or device, encrypted on the server with AES-256-GCM. Tech role and up only; every reveal or copy is written to the audit log; a strong-password generator is built in. See `VAULT_KEY` below.
 - **Warranty tracking** (Warranty page and device Overview): purchase date, warranty end date and a note per device, with expired / ending soon / covered / unknown tiles, a **Look up** link to the manufacturer's warranty page for the serial number (Dell, Lenovo, HP, Apple, Microsoft, ASUS, Acer), CSV import (by serial number or hostname) and CSV export. An alert is raised N days before a warranty ends (Settings).
 - **API keys** (user menu → API keys): personal keys for scripts and integrations, `Authorization: Bearer hpk_…`, limited to a role you pick (viewer, tech or admin, never more than your own), with optional expiry and last-used time. Every console action is available through the REST API, for example `GET /api/agents`, `POST /api/tickets`, `POST /api/agents/{id}/task`, `GET /api/alerts`.
-- **Android app for technicians**: the full console in an app (Android 8+), with push-style notifications for new alerts and end-user chat messages, file downloads to the phone's Downloads folder, and uploads from the phone. See [Android app](#android-app).
+- **Android app for technicians**: the full console in an app (Android 8+), with push-style notifications for new alerts and end-user chat messages, file downloads to the phone's Downloads folder, and uploads from the phone. Download it from the user menu → **Technician app for Android**. See [Android app](#android-app).
+- **Android phones and tablets as managed devices** (Android 8+): the client page's **Android agent (.apk)** link downloads an agent with the server and token built in, so it enrolls itself when opened. The device page shows model, Android version and security patch age, battery level / health / temperature, storage, memory, screen lock, encryption, developer options, USB debugging, root, carrier, network and installed apps, with **Ring** (loud, even on silent), **Locate** (map link), **Lock** and **Send message** buttons. See [Android agent](#android-agent).
 
 ## Quick start
 
@@ -235,7 +236,48 @@ The `android/` folder is a small native app (Java, no third-party libraries). It
 
 The server needs a certificate the phone trusts. A public domain behind Caddy gets one automatically. Plain `http://` on a LAN also works.
 
-### Building the APK
+To install it from your server: user menu → **Technician app for Android** → **Download HostPilot.apk** (or open `https://<your server>/agent/hostpilot-app.apk` on the phone).
+
+## Android agent
+
+`android/agent/` is the agent for managed Android phones and tablets (Java, no third-party libraries, Android 8 or newer). Android doesn't let an app run scripts, so instead of a shell the agent does a fixed set of things:
+
+- **Reports** every check-in (60 s by default): model, Android version and security patch, processor, memory and storage use, battery (level, charging, health, temperature), network interfaces, carrier and connection type, and security posture (screen lock, encryption, developer options, USB debugging, root). Installed apps (user-installed and updated system apps, with where they came from: Google Play, Galaxy Store, sideloaded…) go to the **Apps** tab.
+- **Ring**: plays the alarm sound at full volume for 15 s – 5 min, even on silent, with a Stop button on the phone. The alarm volume is put back afterwards.
+- **Locate**: asks for a fresh position (falls back to the last known one) and shows it on the device page with map links.
+- **Lock**: locks the screen now, with an optional message. It uses device admin with only the "force lock" policy, so HostPilot can't wipe the phone or change its passcode.
+- **Send message**: shows a notification.
+- **Offer update** (device Settings tab, or **Update agent** for several devices): Android only installs apps when the user confirms, so the agent shows an "update available" notification that downloads the new APK from your server. Agents also show it by themselves when the server has a newer build.
+- **Uninstall agent**: the device forgets its credentials, gives up remote lock and shows a notification to uninstall the app.
+
+**Enrolling a phone:** on the client's page, send the **Android agent (.apk)** link to the phone, open it there, open the downloaded file and allow the browser to install apps when asked. The server stamps its address and the client's enrollment token into the file (in the APK Signing Block, so the signature stays valid), and the app enrolls by itself the first time it opens. The user can also type the server address and token in the app, or open a `hostpilot-agent://enroll?server=…&token=…` link.
+
+After enrolling, the app lists the permissions each feature needs, each with an **Allow** button. The device page's **What the agent may do** card shows which ones are on:
+
+| Permission | Needed for |
+| --- | --- |
+| Stay connected (battery unrestricted) | Checking in while the screen is off |
+| Notifications | Send message, the Ring alert, update offers |
+| Location, set to **Allow all the time** | Locate |
+| Remote lock (device admin) | Lock |
+
+The agent runs as a foreground service with a small "Managed by your IT team" notification, which Android requires. It restarts after a reboot or an app update. While the phone sleeps, Android lets it check in less often, so phones count as online for 20 minutes after their last check-in (computers: 3 minutes). An offline alert only fires after an hour, as a warning instead of critical.
+
+Phones don't get scripts, the terminal, files, remote control, patching or the live chart. The server refuses those for Android devices.
+
+### Building the APKs
+
+`android/build-apks.ps1` builds both apps on Windows without Gradle or Android Studio. It needs a JDK 17+ and the Android SDK (`platforms;android-34`, `build-tools;34.0.0`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File android\build-apks.ps1
+```
+
+It writes `server/agents/HostPilot.apk` (technician app), `server/agents/HostPilotAgent.apk` (agent) and `server/agents/HostPilotAgent.json` (the agent's version, which the server offers to phones as an update). Commit those three files: the server serves them from the Docker image. Use `-Only agent` or `-Only app` to build one of them.
+
+The first run creates a signing key at `%USERPROFILE%\.hostpilot\android-signing.jks`, with its password in `android-signing.properties` next to it. **Back up both files.** Android only installs an update over an installed app if it is signed with the same key. With a new key, every phone has to uninstall the app (and enroll again) first.
+
+### Building with GitHub Actions
 
 GitHub Actions builds it (`.github/workflows/android.yml`) whenever something under `android/` changes, or when you run the workflow by hand (**Actions → Android app → Run workflow**).
 
@@ -259,7 +301,7 @@ Then add these repository secrets under **Settings → Secrets and variables →
 
 Keep the `.jks` file and its password safe, and don't commit them; `.gitignore` already excludes `*.jks`. Without the secrets, builds are signed with a throw-away debug key, so you have to uninstall the app before installing each new build.
 
-To build locally instead, open `android/` in Android Studio.
+The GitHub build is the technician app only, and it's signed with the secrets' key, not the `build-apks.ps1` key. A phone can't update from one to the other without uninstalling first, so pick one way and stay with it. You can also open `android/` in Android Studio, which builds both modules (`app` and `agent`).
 
 ## Configuration
 

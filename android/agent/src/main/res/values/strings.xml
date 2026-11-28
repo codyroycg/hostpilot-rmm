@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HostPilot Agent</string>
+    <string name="admin_label">HostPilot remote lock</string>
+    <string name="admin_description">Lets your IT team lock this device\'s screen remotely if it is lost. HostPilot cannot wipe the device or change your passcode.</string>
+</resources>

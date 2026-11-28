@@ -10,8 +10,8 @@ import { deviceEvent } from './history.js';
 
 const ONLINE_WINDOW = 3 * 60 * 1000;
 const isOnline = (a) => isPolling(a.id) || (a.last_seen && Date.now() - a.last_seen < ONLINE_WINDOW);
-const PLATFORMS = ['any', 'windows', 'linux', 'macos'];
-const CLASSES = ['desktop', 'laptop', 'server', 'vm'];
+const PLATFORMS = ['any', 'windows', 'linux', 'macos', 'android'];
+const CLASSES = ['desktop', 'laptop', 'server', 'vm', 'phone', 'tablet'];
 const NAME = /^[\w .@:+$()-]{1,100}$/;
 const HOST = /^[A-Za-z0-9][A-Za-z0-9.:-]{0,253}$/;
 

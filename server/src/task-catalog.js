@@ -242,6 +242,32 @@ export const TASKS = {
   },
 };
 
+// Android has no shell: its tasks are commands the agent app runs itself (job shell "_android", body JSON).
+const ANDROID_ONLY = new Set(['android.ring', 'android.lock', 'android.message', 'android.locate']);
+Object.assign(TASKS, {
+  'android.ring': {
+    title: (a) => `Ring for ${a.seconds} s`, timeout: 60,
+    args: (a) => {
+      const s = Math.round(Number(a.seconds ?? 30));
+      if (!Number.isFinite(s) || s < 5 || s > 300) throw new HttpError(400, 'Ring for 5-300 seconds');
+      return { seconds: String(s) };
+    },
+  },
+  'android.lock': { title: () => 'Lock the screen', timeout: 60, args: (a) => ({ message: noCtl(a.message, 300, 'Message') }) },
+  'android.message': {
+    title: (a) => `Message: ${a.title || a.text.slice(0, 40)}`, timeout: 60,
+    args: (a) => ({ title: noCtl(a.title, 100, 'Title'), text: need(S(a.text, 1000).replace(/\r/g, '').trim(), 'Message') }),
+  },
+  'android.locate': { title: () => 'Locate', timeout: 150, args: () => ({}) },
+});
+
+function androidTask(task, def, rawArgs) {
+  const args = def.args(rawArgs || {}, 'android');
+  const cmd = task.slice('android.'.length);
+  const body = JSON.stringify({ cmd, args: cmd === 'ring' ? { seconds: Number(args.seconds) } : args });
+  return { shell: '_android', body, displayBody: body, name: def.title(args), timeout: def.timeout, args };
+}
+
 export function getTask(task, { allowInternal = false } = {}) {
   const def = TASKS[task];
   if (!def || (def.internal && !allowInternal)) throw new HttpError(400, `Unknown task ${task}`);
@@ -275,6 +301,7 @@ const PS_PRELUDE = "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'Sile
 /** Returns {shell, body, displayBody, name, timeout} or null when the task has no script for this platform. */
 export function buildTask(task, platform, rawArgs = {}, opts = {}) {
   const def = getTask(task, opts);
+  if (platform === 'android' || ANDROID_ONLY.has(task)) return platform === 'android' && ANDROID_ONLY.has(task) ? androidTask(task, def, rawArgs) : null;
   const tpl = templateFor(task, platform);
   if (tpl == null) return null;
   const args = def.args(rawArgs || {}, platform);
@@ -289,6 +316,7 @@ export function buildTask(task, platform, rawArgs = {}, opts = {}) {
   };
 }
 
-export const supportsTask = (task, platform) => platform === 'windows' ? TEMPLATES.has(`${task}.ps1`)
+export const supportsTask = (task, platform) => platform === 'android' ? ANDROID_ONLY.has(task) : ANDROID_ONLY.has(task) ? false
+  : platform === 'windows' ? TEMPLATES.has(`${task}.ps1`)
   : platform === 'macos' ? TEMPLATES.has(`${task}.mac.sh`) || (MAC_PORTABLE.has(task) && TEMPLATES.has(`${task}.sh`)) : TEMPLATES.has(`${task}.sh`);
 export { base as baseName };

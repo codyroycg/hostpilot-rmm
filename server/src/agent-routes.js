@@ -18,6 +18,7 @@ import { recordCheckinChanges, recordSoftwareChanges } from './history.js';
 import { agentRoles, roleServices } from './roles.js';
 import { receiveShot } from './screenshots.js';
 import { monitorServicesFor } from './monitors.js';
+import { stampApk } from './apk-config.js';
 
 const AGENT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agents');
 
@@ -36,6 +37,16 @@ export const AGENT_FILES = {
   'tray.exe': loadFile('HostPilotTray.exe', false),
   'tray-linux.py': loadFile('linux-tray.py', true),
 };
+// Android: the agent APK (built by android/build-apks.ps1) and the technician app. Optional, so a server
+// without them still starts.
+const optionalFile = (name) => (fs.existsSync(path.join(AGENT_DIR, name)) ? loadFile(name, false) : null);
+for (const [k, n] of [['android.apk', 'HostPilotAgent.apk'], ['hostpilot-app.apk', 'HostPilot.apk']]) {
+  const f = optionalFile(n);
+  if (f) AGENT_FILES[k] = f;
+}
+let androidMeta = { versionCode: 0, versionName: '' };
+try { androidMeta = JSON.parse(fs.readFileSync(path.join(AGENT_DIR, 'HostPilotAgent.json'), 'utf8')); } catch { /* no Android build */ }
+export const ANDROID_AGENT = { available: !!AGENT_FILES['android.apk'], app: !!AGENT_FILES['hostpilot-app.apk'], ...androidMeta };
 const INSTALLERS = {
   windows: fs.readFileSync(path.join(AGENT_DIR, 'windows-install.ps1'), 'utf8'),
   linux: fs.readFileSync(path.join(AGENT_DIR, 'linux-install.sh'), 'utf8').replace(/\r\n/g, '\n'),
@@ -45,6 +56,7 @@ export const AGENT_VERSIONS = {
   windows: AGENT_FILES['windows.ps1'].version,
   linux: AGENT_FILES['linux.sh'].version,
   macos: AGENT_FILES['macos.sh'].version,
+  android: androidMeta.versionName || '',
 };
 
 function validToken(token) {
@@ -78,6 +90,11 @@ const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null 
 route('GET', '/agent/:file', (ctx) => {
   const f = AGENT_FILES[ctx.params.file];
   if (!f) throw new HttpError(404, 'Not found');
+  if (ctx.params.file.endsWith('.apk')) {
+    ctx.res.writeHead(200, { 'Content-Type': 'application/vnd.android.package-archive', 'Content-Length': f.buf.length, 'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="${ctx.params.file === 'android.apk' ? 'HostPilot-Agent.apk' : 'HostPilot.apk'}"` });
+    return ctx.res.end(f.buf);
+  }
   sendText(ctx.res, 200, f.buf, 'application/octet-stream');
 });
 
@@ -99,7 +116,7 @@ route('POST', '/api/agent/enroll', (ctx) => {
   const { token, hostname, platform } = ctx.body;
   const t = validToken(token);
   if (!t) throw new HttpError(403, 'Invalid or expired enrollment token');
-  if (!PLATFORMS.includes(platform)) throw new HttpError(400, 'platform must be windows, linux or macos');
+  if (!PLATFORMS.includes(platform)) throw new HttpError(400, 'platform must be windows, linux, macos or android');
   const id = uuid();
   const secret = randHex(32);
   tx(() => {
@@ -158,7 +175,12 @@ route('POST', '/api/agent/checkin', (ctx) => {
   if (Array.isArray(b.core_load)) fields.core_load = JSON.stringify(b.core_load.slice(0, 512).map((v) => Math.max(0, Math.min(100, Math.round(num(v) || 0)))));
   if (b.chassis !== undefined || b.is_virtual !== undefined) {
     fields.device_class = deviceClass({ chassis: Array.isArray(b.chassis) ? b.chassis.map(Number) : [], virtual: b.is_virtual === true || b.is_virtual === 'true',
-      pcType: num(b.pc_type), platform: a.platform, os: fields.os_name || a.os_name || '', macModel: str(b.mac_model, 100) || '' });
+      pcType: num(b.pc_type), platform: a.platform, os: fields.os_name || a.os_name || '', macModel: str(b.mac_model, 100) || '', form: str(b.form, 20) || '' });
+  }
+  // phones and tablets: battery, security posture, carrier, last located position…
+  if (a.platform === 'android' && b.mobile && typeof b.mobile === 'object') {
+    const m = JSON.stringify(b.mobile);
+    if (m.length <= 16384) fields.mobile = m;
   }
   let services = null;
   if (Array.isArray(b.services)) {
@@ -184,7 +206,8 @@ route('POST', '/api/agent/checkin', (ctx) => {
 
 const LAPTOP = new Set([8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32]);
 const SERVER_CHASSIS = new Set([17, 23, 25, 28, 29]);
-function deviceClass({ chassis, virtual, pcType, platform, os, macModel }) {
+function deviceClass({ chassis, virtual, pcType, platform, os, macModel, form }) {
+  if (platform === 'android') return form === 'tablet' ? 'tablet' : 'phone';
   if (virtual) return 'vm';
   if (platform === 'macos') return /^MacBook/i.test(macModel) ? 'laptop' : /^Xserve/i.test(macModel) ? 'server' : 'desktop';
   if (/server/i.test(os) || chassis.some((c) => SERVER_CHASSIS.has(c)) || pcType === 4 || pcType === 5) return 'server';
@@ -275,6 +298,10 @@ route('GET', '/api/agent/poll', async (ctx) => {
   }
   // tray_version '' tells Windows agents to remove the taskbar icon
   const trayVersion = s.tray_icon ? AGENT_FILES['tray.exe'].version : '';
+  if (a.platform === 'android') {
+    // the app compares versionCode (a number) to its own to offer an update
+    return { jobs, want_inventory: wantInv, version: String(androidMeta.versionCode || ''), version_name: androidMeta.versionName || '', checkin_seconds: s.checkin_seconds };
+  }
   return { jobs, want_inventory: wantInv, version, tray_version: trayVersion, checkin_seconds: s.checkin_seconds,
     chat_token: a.platform === 'windows' ? chatTokenFor(a.id) : undefined };
 });
@@ -357,6 +384,13 @@ route('GET', '/download/:token/:file', (ctx) => {
         .replace('set -eu', 'set -eu\nexec >>/var/log/hostpilot-install.log 2>&1\necho "--- $(date) HostPilot package install"');
       buf = buildPkg({ identifier: 'com.hostpilot.agent.installer', version: '1.0', script });
       type = 'application/octet-stream';
+      break;
+    }
+    case 'HostPilot-Agent.apk': {
+      // Android: the agent app with this server and token stamped in, so it enrolls itself when first opened
+      if (!AGENT_FILES['android.apk']) throw new HttpError(404, "The Android agent isn't on this server (build it with android/build-apks.ps1)");
+      buf = stampApk(AGENT_FILES['android.apk'].buf, server, token);
+      type = 'application/vnd.android.package-archive';
       break;
     }
     case 'hostpilot-install-macos.sh':

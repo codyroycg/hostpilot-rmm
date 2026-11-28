@@ -101,6 +101,7 @@ function meter(v) {
 const ICONS = {
   windows: '<svg viewBox="0 0 24 24" fill="#38bdf8"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>',
   macos: '<svg viewBox="0 0 24 24" fill="#a3a3a3"><path d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7-1.2-1.7-3-1.9-3.6-2-1.5-.2-3 .9-3.8.9s-2-.9-3.3-.9c-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8s2 .8 3.3.8c1.4 0 2.3-1.3 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9 0 0-2.8-1.1-2.8-4.2zM14 5.3c.7-.9 1.2-2 1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.2.1 2.3-.6 3.1-1.5z"/></svg>',
+  android: '<svg viewBox="0 0 24 24" fill="#3ddc84"><path d="M6 18c0 .6.4 1 1 1h1v3.5c0 .8.7 1.5 1.5 1.5s1.5-.7 1.5-1.5V19h2v3.5c0 .8.7 1.5 1.5 1.5s1.5-.7 1.5-1.5V19h1c.6 0 1-.4 1-1V8H6v10zM3.5 8C2.7 8 2 8.7 2 9.5v7c0 .8.7 1.5 1.5 1.5S5 17.3 5 16.5v-7C5 8.7 4.3 8 3.5 8zm17 0c-.8 0-1.5.7-1.5 1.5v7c0 .8.7 1.5 1.5 1.5s1.5-.7 1.5-1.5v-7c0-.8-.7-1.5-1.5-1.5zm-4.97-5.84 1.3-1.3c.2-.2.2-.51 0-.71-.2-.2-.51-.2-.71 0l-1.48 1.48A5.84 5.84 0 0 0 12 1c-.96 0-1.86.23-2.66.63L7.85.15c-.2-.2-.51-.2-.71 0-.2.2-.2.51 0 .71l1.31 1.31A5.98 5.98 0 0 0 6 7h12c0-1.99-.97-3.75-2.47-4.84zM10 5H9V4h1v1zm5 0h-1V4h1v1z"/></svg>',
   linux: '<svg viewBox="0 0 24 24" fill="#f59e0b"><path d="M12 2c-2.2 0-3.5 1.9-3.5 4.3 0 1.5.3 2.4-.6 3.9C6.8 12 5 14.4 5 17c0 .8.2 1.4.5 1.9-.6.4-1 .9-1 1.5C4.5 21.5 6 22 8 22c1.3 0 2.3-.4 3-.9.3.1.6.1 1 .1s.7 0 1-.1c.7.5 1.7.9 3 .9 2 0 3.5-.5 3.5-1.6 0-.6-.4-1.1-1-1.5.3-.5.5-1.1.5-1.9 0-2.6-1.8-5-2.9-6.8-.9-1.5-.6-2.4-.6-3.9C15.5 3.9 14.2 2 12 2z"/></svg>',
 };
 const osCell = (a) => `<span class="os">${ICONS[a.platform] || ''}${esc(a.os_name || a.platform || '')}</span>`;
@@ -110,7 +111,7 @@ const SHELLS_FOR = { windows: ['powershell', 'cmd', 'python'], linux: ['bash', '
 // shell -> platforms that can run it
 const SHELL_OS = { powershell: ['windows'], cmd: ['windows'], bash: ['linux', 'macos'], sh: ['linux', 'macos'], zsh: ['macos', 'linux'], python: ['windows', 'linux', 'macos'] };
 const shellIcon = (sh) => { const p = SHELL_OS[sh] || []; return p.length === 1 ? ICONS[p[0]] : p.includes('windows') ? '' : ICONS.linux + ICONS.macos; };
-const PLATFORM_NAME = { windows: 'Windows', linux: 'Linux', macos: 'macOS' };
+const PLATFORM_NAME = { windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android' };
 
 async function copyText(text) {
   try { await navigator.clipboard.writeText(text); }
@@ -819,7 +820,7 @@ function netDeviceModal(d, onSaved) {
 }
 
 // ---------------- device class, per-core CPU ----------------
-const CLASS_INFO = { desktop: ['Desktop', WC.pink], laptop: ['Laptop', WC.purple], server: ['Server', WC.blue], vm: ['Virtual machine', WC.teal] };
+const CLASS_INFO = { desktop: ['Desktop', WC.pink], laptop: ['Laptop', WC.purple], server: ['Server', WC.blue], vm: ['Virtual machine', WC.teal], phone: ['Phone', WC.green], tablet: ['Tablet', WC.olive] };
 const classBadge = (c) => { const [l, col] = CLASS_INFO[c] || CLASS_INFO.desktop; return `<span class="badge" style="color:${col};border-color:${col}55">${l}</span>`; };
 function coreGrid(loads) {
   const color = (v) => (v >= 90 ? 'var(--bad)' : v >= 70 ? 'var(--warn)' : 'var(--ok)');
@@ -1242,7 +1243,7 @@ async function pageDevices(view) {
       <input type="search" id="dev-q" placeholder="Search any field: name, IP, user, serial, model, online…" value="${esc(f.q)}">
       <select id="dev-client"><option value="">All clients</option>${clients.map((c) => `<option value="${c.id}" ${String(f.client) === String(c.id) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
       <select id="dev-status"><option value="">Any status</option><option value="online">Online</option><option value="offline">Offline</option><option value="alerts">With alerts</option><option value="maintenance">Maintenance</option></select>
-      <select id="dev-platform"><option value="">All platforms</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="macos">macOS</option></select>
+      <select id="dev-platform"><option value="">All platforms</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="macos">macOS</option><option value="android">Android</option></select>
       <select id="dev-class"><option value="">All device types</option><option value="desktop">Desktops</option><option value="laptop">Laptops</option><option value="server">Servers</option><option value="vm">Virtual machines</option></select>
       <span class="muted small" id="dev-count"></span><span class="grow"></span>
       <button class="btn sm" data-action="dev-columns" title="Show, hide and reorder columns">☷ Columns</button>
@@ -1336,6 +1337,7 @@ async function pageDevices(view) {
 async function pageDevice(view, id, tab = 'overview') {
   const a = await api('GET', `/api/agents/${id}`);
   const win = a.platform === 'windows';
+  if (a.platform === 'android') return pageAndroid(view, a, tab);
   const tabs = [['overview', 'Overview'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ...(win ? [['registry', 'Registry']] : []),
     ['updates', 'Updates'], ['software', 'Software'], ['users', 'Users'], ['hardware', 'Hardware'], ['firewall', 'Firewall'], ['compliance', 'Compliance'],
     ...(win || a.platform === 'linux' ? [['chat', 'Chat']] : []), ...(win ? [['screenshots', 'Screenshots']] : []), ['history', 'History'], ['jobs', 'Script history'], ['alerts', 'Alerts'],
@@ -1360,6 +1362,132 @@ async function pageDevice(view, id, tab = 'overview') {
     jobs: devJobs, alerts: devAlerts, settings: devSettings, history: devHistory, screenshots: devScreenshots, tickets: devTickets, docs: devDocs,
   }[tab] || devOverview;
   await fn(el, a);
+}
+
+// ---------------- Android phones & tablets ----------------
+// No shell on Android: the agent app runs a fixed set of commands (ring, lock, message, locate) and reports
+// inventory, battery, security posture and installed apps.
+async function pageAndroid(view, a, tab) {
+  const tech = can('tech');
+  const tabs = [['overview', 'Overview'], ['software', 'Apps'], ['history', 'History'], ['jobs', 'Command history'], ['alerts', 'Alerts'],
+    ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']];
+  const cmd = (k, label, title) => `<button class="btn" data-action="android-cmd" data-cmd="${k}" data-id="${a.id}" title="${esc(title)}">${label}</button>`;
+  view.innerHTML = `
+    <div class="page-head"><div>
+      <h1>${statusDot(a)}${esc(a.hostname)} <span class="obj-id">${esc(a.id)}</span></h1>
+      <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}</div></div>
+      <div class="row">${tech ? `${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
+    ${a.online ? '' : `<div class="card small" style="margin-bottom:12px;border-color:var(--warn)">The device hasn't checked in for ${fmtAgo(a.last_seen).replace(/ ago$/, '')}. Commands wait and run when it's back online. Phones check in less often while asleep.</div>`}
+    <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
+    <div id="tab"></div>`;
+  const fn = { overview: androidOverview, software: devSoftware, history: devHistory, jobs: devJobs, alerts: devAlerts, tickets: devTickets, docs: devDocs, settings: devSettings }[tab] || androidOverview;
+  await fn($('#tab'), a);
+}
+
+async function androidOverview(el, a) {
+  const kv = (k, v) => `<dt>${k}</dt><dd>${v || '<span class="muted">—</span>'}</dd>`;
+  const m = a.mobile || {}, b = m.battery || {}, s = m.security || {}, p = m.agent || {};
+  const yes = (v, good = true) => v == null ? '' : badge(v ? 'yes' : 'no', v === good ? 'ok' : 'bad');
+  const patchAge = s.patch ? Math.floor((Date.now() - Date.parse(s.patch)) / 86400000) : null;
+  const loc = m.location;
+  const disks = a.disks || [];
+  const perm = (on, label, hint) => `<tr><td>${label}<div class="small muted">${hint}</div></td><td class="right">${on ? badge('allowed', 'ok') : badge('not allowed', 'warn')}</td></tr>`;
+  el.innerHTML = `<div class="grid cols-2">
+    <div class="card"><h3>Device</h3><dl class="kv">
+      ${kv('Model', esc([a.manufacturer, a.model].filter(Boolean).join(' ')))}${kv('Android', esc(a.os_version))}
+      ${kv('Processor', esc(a.cpu_model) + (a.cpu_cores ? ` <span class="muted">(${a.cpu_cores} cores)</span>` : ''))}${kv('Memory', a.ram_total ? fmtBytes(a.ram_total) : '')}
+      ${kv('Build', `<span class="mono small">${esc(m.build)}</span>`)}${kv('Android ID', `<span class="mono small">${esc(m.android_id)}</span>`)}
+    </dl></div>
+    <div class="card"><h3>Battery & storage</h3><dl class="kv">
+      ${kv('Battery', b.level != null ? `${batteryMeter(b.level)}<div class="small muted">${b.charging ? `charging${b.plugged ? ` (${esc(b.plugged)})` : ''}` : 'on battery'}</div>` : '')}
+      ${kv('Battery health', b.health ? (b.health === 'good' ? badge('good', 'ok') : badge(b.health, 'bad')) : '')}${kv('Temperature', b.temp_c != null ? `${b.temp_c} °C` : '')}
+      ${kv('Memory in use', `<div>${meter(a.mem_pct)}</div>`)}
+      ${disks.map((d) => kv(esc(d.mount), `${meter(d.total ? ((d.total - d.free) / d.total) * 100 : null)}<div class="small muted">${fmtBytes(d.free)} free of ${fmtBytes(d.total)}</div>`)).join('')}
+    </dl></div>
+    <div class="card"><h3>Security</h3><dl class="kv">
+      ${kv('Screen lock', yes(s.screen_lock))}${kv('Encrypted', yes(s.encrypted))}
+      ${kv('Security patch', s.patch ? `${esc(s.patch)} ${patchAge > 90 ? badge(`${Math.floor(patchAge / 30)} months old`, 'bad') : patchAge > 45 ? badge(`${patchAge} days old`, 'warn') : ''}` : '')}
+      ${kv('Developer options', yes(s.dev_options, false))}${kv('USB debugging', yes(s.usb_debugging, false))}${kv('Rooted', yes(s.rooted, false))}
+    </dl></div>
+    <div class="card"><h3>Network & agent</h3><dl class="kv">
+      ${kv('Connection', esc(m.connection))}${kv('Carrier', esc(m.carrier || m.sim))}
+      ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}
+      ${kv('Started', a.boot_time ? `${fmtDate(a.boot_time)} <span class="muted">(up ${fmtDur(Date.now() - a.boot_time)})</span>` : '')}
+      ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}
+      ${kv('Agent version', `<span class="mono">${esc(a.agent_version)}</span>${a.update_pending ? ' ' + badge('update available', 'info') : ''}`)}
+      ${kv('Apps inventory', a.inventory_at ? fmtAgo(a.inventory_at) : 'pending')}
+    </dl></div>
+    <div class="card"><h3>Location</h3>${loc && loc.lat != null
+      ? `<dl class="kv">${kv('Position', `<span class="mono">${Number(loc.lat).toFixed(5)}, ${Number(loc.lon).toFixed(5)}</span> <span class="muted">(within ${esc(loc.acc)} m)</span>`)}${kv('When', `${fmtDate(loc.ts)} <span class="muted">(${fmtAgo(loc.ts)})</span>`)}</dl>
+        <div class="row" style="margin-top:8px"><a class="btn sm" href="https://www.openstreetmap.org/?mlat=${encodeURIComponent(loc.lat)}&mlon=${encodeURIComponent(loc.lon)}#map=17/${encodeURIComponent(loc.lat)}/${encodeURIComponent(loc.lon)}" target="_blank" rel="noopener noreferrer">Open map</a>
+        <a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${loc.lat},${loc.lon}`)}" target="_blank" rel="noopener noreferrer">Google Maps</a></div>`
+      : '<div class="small muted">No position yet. Press <strong>Locate</strong> to ask the device for it (the app needs location access, set to "Allow all the time").</div>'}</div>
+    <div class="card"><h3>What the agent may do</h3><table class="dash"><tbody>
+      ${perm(p.battery_unrestricted, 'Stay connected', 'Battery unrestricted, so it checks in while the screen is off')}
+      ${perm(p.notifications, 'Notifications', 'Needed for Send message and the Ring alert')}
+      ${perm(p.location && p.background_location, 'Location (all the time)', p.location && !p.background_location ? 'Only while the app is open: Locate fails in the background' : 'Needed for Locate')}
+      ${perm(p.lock, 'Remote lock', 'Device admin, needed for Lock')}
+    </tbody></table><div class="small muted" style="margin-top:8px">The user turns these on in the HostPilot Agent app on the device.</div></div>
+    <div class="card" id="ov-assign"><h3>Contact, roles & patching</h3><div class="muted small">Loading…</div></div>
+    ${chartCard('perf', 'Memory & storage')}
+    ${a.notes ? `<div class="card"><h3>Notes</h3><div style="white-space:pre-wrap">${esc(a.notes)}</div></div>` : ''}
+  </div>`;
+  const perf = chartPanel(a, 'perf', [['mem', 'Memory', 'var(--c2)'], ['disk', 'Storage', 'var(--c3)']]);
+  await Promise.all([perf(), devAssignCard(a).catch(() => {})]);
+}
+
+/** Battery bar: full is good, so the colours run the other way from the usage meters. */
+function batteryMeter(level) {
+  const cls = level <= 15 ? 'bad' : level <= 30 ? 'warn' : '';
+  return `<div class="meter"><div class="bar ${cls}"><span style="width:${Math.max(0, Math.min(100, level))}%"></span></div><span class="n">${Math.round(level)}%</span></div>`;
+}
+
+async function androidCommand(a, cmd) {
+  const send = async (task, args, what) => {
+    const j = await deviceTask(a.id, task, args, { wait: false });
+    closeModal();
+    toast(a.online ? `${what}: sent to ${a.hostname}` : `${what}: queued until ${a.hostname} checks in`);
+    if (task === 'android.locate') watchJob(j.id, a);
+    return j;
+  };
+  if (cmd === 'ring') {
+    const m = openModal(`Ring ${esc(a.hostname)}`, `<form id="ar-form"><p class="small muted">Plays the alarm sound at full volume, even when the device is on silent, until someone taps Stop or the time runs out.</p>
+      <div class="field"><label>Ring for</label><select name="seconds"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option></select></div></form>`,
+    { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" form="ar-form">Ring</button>' });
+    $('#ar-form', m).addEventListener('submit', guard(async (e) => { e.preventDefault(); await send('android.ring', { seconds: Number(new FormData(e.target).get('seconds')) }, 'Ring'); }));
+  } else if (cmd === 'message') {
+    const m = openModal(`Message ${esc(a.hostname)}`, `<form id="am-form"><div class="field"><label>Title</label><input name="title" type="text" maxlength="100" value="Message from IT"></div>
+      <div class="field"><label>Message</label><textarea name="text" rows="4" maxlength="1000" required autofocus></textarea></div>
+      <p class="small muted">Shows as a notification on the device. ${a.mobile?.agent?.notifications === false ? '<strong style="color:var(--warn)">Notifications are turned off for the app on this device, so it can\'t be shown.</strong>' : ''}</p></form>`,
+    { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" form="am-form">Send</button>' });
+    $('#am-form', m).addEventListener('submit', guard(async (e) => { e.preventDefault(); const f = new FormData(e.target); await send('android.message', { title: f.get('title'), text: f.get('text') }, 'Message'); }));
+  } else if (cmd === 'lock') {
+    const off = a.mobile?.agent?.lock === false;
+    const m = openModal(`Lock ${esc(a.hostname)}`, `<form id="al-form"><p>Locks the screen right away. The user unlocks it with their PIN, pattern, password or fingerprint as usual.</p>
+      ${a.mobile?.security?.screen_lock === false ? '<p class="small" style="color:var(--warn)">This device has no screen lock set, so anyone can unlock it with a swipe.</p>' : ''}
+      ${off ? '<p class="small" style="color:var(--warn)">Remote lock isn\'t turned on in the app on this device, so this will fail until the user allows it.</p>' : ''}
+      <div class="field"><label>Message to show after locking <span class="muted">(optional)</span></label><input name="message" type="text" maxlength="300" placeholder="e.g. This phone was reported lost. Call 555-0100."></div></form>`,
+    { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn danger" form="al-form">Lock now</button>' });
+    $('#al-form', m).addEventListener('submit', guard(async (e) => { e.preventDefault(); await send('android.lock', { message: new FormData(e.target).get('message') }, 'Lock'); }));
+  } else if (cmd === 'locate') {
+    await send('android.locate', {}, 'Locate');
+  }
+}
+
+/** Follows a queued command and opens its result when it finishes (Locate shows the position). */
+function watchJob(id, a) {
+  let n = 0;
+  const t = setInterval(guard(async () => {
+    const j = await api('GET', `/api/jobs/${id}`).catch(() => null);
+    if (++n > 60 || !j || ['success', 'failed', 'timeout', 'cancelled'].includes(j.status)) {
+      clearInterval(t);
+      if (!j || !['success', 'failed', 'timeout'].includes(j.status)) return;
+      if (j.status === 'success') toast(`${a.hostname} located`);
+      else toast(`Locate failed: ${(j.stderr || j.stdout || j.status).split('\n')[0]}`, 'error');
+      if (location.hash.startsWith(`#/devices/${a.id}`)) router();
+    }
+  }), 3000);
+  state.timers.push(t);
 }
 
 async function devOverview(el, a) {
@@ -1567,13 +1695,13 @@ async function devSoftware(el, a) {
   const tech = can('tech');
   el.innerHTML = `<div class="toolbar"><input type="search" id="sw-q" placeholder="Filter ${sw.length} packages…">
       <span class="muted small">Inventory updated ${fmtAgo(a.inventory_at)}</span><span class="grow"></span>
-      ${tech && a.platform !== 'macos' ? '<button class="btn primary" id="sw-install">Install software…</button>' : ''}</div>
+      ${tech && !['macos', 'android'].includes(a.platform) ? '<button class="btn primary" id="sw-install">Install software…</button>' : ''}</div>
     <div class="card flush"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Version</th><th>Publisher</th>${tech ? '<th></th>' : ''}</tr></thead><tbody id="sw-body"></tbody></table></div></div>`;
   const draw = () => {
     const q = $('#sw-q').value.toLowerCase();
     const rows = sw.filter((s) => !q || `${s.name} ${s.publisher}`.toLowerCase().includes(q));
     $('#sw-body').innerHTML = rows.slice(0, 2000).map((s) => `<tr><td>${esc(s.name)}</td><td class="mono small">${esc(s.version)}</td><td class="small muted">${esc(s.publisher)}</td>
-      ${tech && a.platform === 'macos' ? '<td class="right small muted">—</td>' : ''}${tech && a.platform !== 'macos' ? `<td class="right nowrap"><button class="btn sm" data-sw="reinstall" data-name="${esc(s.name)}">Reinstall</button> <button class="btn sm danger" data-sw="uninstall" data-name="${esc(s.name)}">Uninstall</button></td>` : ''}</tr>`).join('')
+      ${tech && ['macos', 'android'].includes(a.platform) ? '<td class="right small muted">—</td>' : ''}${tech && !['macos', 'android'].includes(a.platform) ? `<td class="right nowrap"><button class="btn sm" data-sw="reinstall" data-name="${esc(s.name)}">Reinstall</button> <button class="btn sm danger" data-sw="uninstall" data-name="${esc(s.name)}">Uninstall</button></td>` : ''}</tr>`).join('')
       || `<tr><td colspan="4" class="empty">No software inventory yet</td></tr>`;
   };
   $('#sw-q').addEventListener('input', draw);
@@ -2267,14 +2395,14 @@ async function devSettings(el, a) {
       <div class="field"><label>Client</label><select name="client_id"><option value="">— none —</option>${clients.map((c) => `<option value="${c.id}" ${c.id === a.client_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
       <div class="field"><label>Notes</label><textarea name="notes" rows="5">${esc(a.notes)}</textarea></div>
       <div class="field"><label class="check"><input type="checkbox" name="maintenance" ${a.maintenance ? 'checked' : ''}> Maintenance mode (suppress alerts)</label></div>
-      <div class="field"><label>Extra services to monitor on this device</label><input type="text" name="watch_services" value="${esc(a.watch_services || '')}" placeholder="${a.platform === 'windows' ? 'e.g. MSSQLSERVER, W3SVC' : 'e.g. nginx, postgresql'}">
-        <div class="small muted">Comma separated service names. You get an alert when one stops. Services for all devices are set in Settings.</div></div>
+      ${a.platform === 'android' ? '' : `<div class="field"><label>Extra services to monitor on this device</label><input type="text" name="watch_services" value="${esc(a.watch_services || '')}" placeholder="${a.platform === 'windows' ? 'e.g. MSSQLSERVER, W3SVC' : 'e.g. nginx, postgresql'}">
+        <div class="small muted">Comma separated service names. You get an alert when one stops. Services for all devices are set in Settings.</div></div>`}
       <button class="btn primary">Save</button></form>
-    <div class="card"><h2>Agent</h2>
-      <p class="small muted">Installed version <span class="mono">${esc(a.agent_version) || '—'}</span>${a.update_pending ? ' · a newer version is available (it installs automatically)' : ' · up to date'}.
+    ${a.platform === 'android' ? `<div class="card"><h2>Agent</h2><p class="small muted">Installed version <span class="mono">${esc(a.agent_version) || '—'}</span>${a.update_pending ? ' · a newer version is available' : ' · up to date'}. Android only installs an app when the user confirms, so "Offer update" shows an update notification on the device; the user taps it and installs.</p>
+      <button class="btn" data-action="update-agent" data-id="${a.id}">Offer update</button></div>` : `<div class="card"><h2>Agent</h2><p class="small muted">Installed version <span class="mono">${esc(a.agent_version) || '—'}</span>${a.update_pending ? ' · a newer version is available (it installs automatically)' : ' · up to date'}.
       "Update agent now" makes the agent download the latest version${a.platform === 'windows' ? ', runner and taskbar icon' : ''} and restart, even if it looks up to date.
       ${a.online ? '' : 'The device is offline, so the update runs when it reconnects.'}</p>
-      <button class="btn" data-action="update-agent" data-id="${a.id}">Update agent now</button></div>
+      <button class="btn" data-action="update-agent" data-id="${a.id}">Update agent now</button></div>`}
     ${can('admin') ? `<div class="card"><h2>Danger zone</h2>
       <p class="small muted">Uninstall removes the agent from the host the next time it checks in, then you can remove the device record.</p>
       <div class="row"><button class="btn danger" data-action="uninstall-agent" data-id="${a.id}">Uninstall agent</button>
@@ -2425,8 +2553,14 @@ async function pageClient(view, id) {
           <a class="btn" href="${esc(dlUrl(c.server_url, latest.token, 'hostpilot-install-macos.sh'))}">⬇ macOS install script (.sh)</a>
           <button class="btn sm" data-action="copy" data-text="${esc(dlUrl(c.server_url, latest.token, 'hostpilot-install-macos.sh'))}">Copy link</button>
         </div>
+        ${c.android_agent ? `<div class="row field">
+          <a class="btn primary" href="${esc(dlUrl(c.server_url, latest.token, 'HostPilot-Agent.apk'))}">⬇ Android agent (.apk)</a>
+          <button class="btn sm" data-action="copy" data-text="${esc(dlUrl(c.server_url, latest.token, 'HostPilot-Agent.apk'))}">Copy link</button>
+          <span class="small muted">Phones and tablets, Android 8 or newer</span>
+        </div>` : ''}
         <p class="small muted">Email the link to the client. Windows: double-click the .exe and approve the admin prompt. It isn't code-signed, so SmartScreen may warn
           ("More info → Run anyway"); <code>HostPilot-Setup.exe /quiet</code> installs silently (e.g. via GPO/Intune). Linux: <code>sudo bash hostpilot-install.sh</code>. macOS (10.15 Catalina or newer): open the .pkg; it isn't signed, so the first time right-click it → <strong>Open</strong> → Open (or System Preferences → Security &amp; Privacy → Open Anyway). Silent: <code>sudo installer -pkg HostPilot-Installer.pkg -target /</code>.
+          ${c.android_agent ? 'Android: open the link <em>on the phone</em>, open the downloaded file and allow installing from the browser when asked. When the app opens it enrolls by itself (the server and token are inside the file), then the user taps <strong>Allow</strong> for the features you need: stay connected, notifications, location and remote lock.' : ''}
           Links stop working when the token expires or is revoked.</p>
         <h3>Or use a one-line command</h3>
         <label>Windows: elevated PowerShell (Windows 10 / Server 2016 or newer)</label>
@@ -3308,14 +3442,15 @@ async function devAssignCard(a) {
   const [contacts, patch] = await Promise.all([a.client_id ? api('GET', `/api/contacts?client_id=${a.client_id}`) : Promise.resolve([]), api('GET', `/api/agents/${a.id}/patch`)]);
   if (!$('#ov-assign')) return;
   const p = patch.policy;
-  box.innerHTML = `<h3>Contact, roles & patching</h3><dl class="kv">
+  const phone = a.platform === 'android'; // no server roles or OS patching on phones
+  box.innerHTML = `<h3>${phone ? 'Contact & warranty' : 'Contact, roles & patching'}</h3><dl class="kv">
     <dt>Contact</dt><dd>${can('tech') ? `<select id="ov-contact" style="width:auto;max-width:100%"><option value="">— none —</option>${contacts.map((c) => `<option value="${c.id}" ${c.id === a.contact_id ? 'selected' : ''}>${esc(c.name)}${c.email ? ` (${esc(c.email)})` : ''}</option>`).join('')}</select>
       <button class="btn sm" data-action="new-contact" data-client="${a.client_id || ''}">+ New</button>` : esc(a.contact_name || '—')}
       ${a.contact_email || a.contact_phone ? `<div class="small muted">${[a.contact_email ? `<a href="mailto:${esc(a.contact_email)}">${esc(a.contact_email)}</a>` : '', esc(a.contact_phone || '')].filter(Boolean).join(' · ')}</div>` : ''}</dd>
-    <dt>Server roles</dt><dd>${(a.roles || []).length ? a.roles.map((r) => `<a href="#/roles">${badge(r.label, 'info')}</a>`).join(' ') : `<span class="muted">${a.roles_at ? 'none detected' : 'not checked yet'}</span>`}</dd>
+    ${phone ? '' : `<dt>Server roles</dt><dd>${(a.roles || []).length ? a.roles.map((r) => `<a href="#/roles">${badge(r.label, 'info')}</a>`).join(' ') : `<span class="muted">${a.roles_at ? 'none detected' : 'not checked yet'}</span>`}</dd>
     <dt>Patch policy</dt><dd>${p ? `<a href="#/patching/policies/${p.id}">${esc(p.name)}</a>${patch.source === 'override' ? ` ${badge('override', 'warn')}` : ''}
       <div class="small muted">${p.window.open ? `Window open until ${esc(p.window.open_until)}` : p.window.next_start ? `Next window ${esc(p.window.next_start)}` : ''}</div>`
-    : patch.source === 'override-none' ? `${badge('patching disabled', 'warn')} <span class="small muted">(override)</span>` : '<span class="muted">none</span>'}</dd>
+    : patch.source === 'override-none' ? `${badge('patching disabled', 'warn')} <span class="small muted">(override)</span>` : '<span class="muted">none</span>'}</dd>`}
     <dt>Warranty</dt><dd>${a.warranty_end ? (() => { const days = Math.round((Date.parse(a.warranty_end) - Date.parse(new Date().toISOString().slice(0, 10))) / 86400000);
       return `${esc(a.warranty_end)} ${days < 0 ? badge('expired', 'bad') : days <= 90 ? badge(`${days} days left`, 'warn') : ''}`; })() : '<span class="muted">unknown</span>'}
       ${a.purchase_date ? `<div class="small muted">purchased ${esc(a.purchase_date)}</div>` : ''}${can('tech') ? ' <button class="btn sm" id="ov-warranty">Edit</button>' : ''}</dd>
@@ -3610,6 +3745,7 @@ Object.assign(ACTIONS, {
     { label: 'Preferences', icon: '⚙', run: () => preferencesModal() },
     { label: 'Change password', icon: '🔑', href: '#/settings' },
     { label: 'API keys', icon: '🗝', run: () => apiKeysModal() },
+    { label: 'Technician app for Android', icon: '📱', run: () => phoneAppModal() },
     '-',
     { label: 'Sign out', icon: '⎋', run: () => ACTIONS.logout() },
   ]),
@@ -3881,7 +4017,7 @@ async function monitorModal(mon, d, onSaved) {
         <div class="field"><label>Condition</label><select name="type" id="mon-type">${groups.map((g) => `<optgroup label="${esc(g)}">${Object.entries(d.types).filter(([, t]) => t.group === g).map(([k, t]) => `<option value="${k}" ${k === v.type ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}</optgroup>`).join('')}</select></div></div>
       <div class="form-grid" id="mon-params"></div>
       <h3 style="margin-top:8px">Devices</h3>
-      <div class="form-grid"><div class="field"><label>Platform</label><select name="platform">${[['any', 'All platforms'], ['windows', 'Windows'], ['linux', 'Linux'], ['macos', 'macOS']].map(([k, l]) => `<option value="${k}" ${k === (v.target.platform || 'any') ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="form-grid"><div class="field"><label>Platform</label><select name="platform">${[['any', 'All platforms'], ['windows', 'Windows'], ['linux', 'Linux'], ['macos', 'macOS'], ['android', 'Android']].map(([k, l]) => `<option value="${k}" ${k === (v.target.platform || 'any') ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div class="field"><label>Device types (none = all)</label><div class="row">${Object.entries(CLASS_INFO).map(([k, [l]]) => `<label class="check"><input type="checkbox" name="cls-${k}" ${(v.target.classes || []).includes(k) ? 'checked' : ''}> ${esc(l)}</label>`).join('')}</div></div></div>
       <div class="field"><label>Clients (none = all)</label><div class="check-list">${clients.map((c) => `<label class="check"><input type="checkbox" name="cl-${c.id}" ${(v.target.clients || []).includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<span class="muted small">No clients</span>'}</div></div>
       <details ${v.target.agents?.length ? 'open' : ''}><summary class="small">Or pick specific devices (overrides the filters above)</summary><div class="check-list">${agents.map((a) => `<label class="check"><input type="checkbox" name="ag-${a.id}" ${(v.target.agents || []).includes(a.id) ? 'checked' : ''}> ${esc(a.hostname)}</label>`).join('')}</div></details>
@@ -4262,7 +4398,20 @@ Object.assign(ACTIONS, {
   'api-keys': () => apiKeysModal(),
   reboot: async (el) => rebootModal(await api('GET', `/api/agents/${el.dataset.id}`)),
   shutdown: async (el) => rebootModal(await api('GET', `/api/agents/${el.dataset.id}`), 'shutdown'),
+  'android-cmd': async (el) => androidCommand(await api('GET', `/api/agents/${el.dataset.id}`), el.dataset.cmd),
 });
+
+// ---------------- technician app ----------------
+function phoneAppModal() {
+  const url = `${location.origin}/agent/hostpilot-app.apk`;
+  openModal('Technician app for Android', `<p>The HostPilot console as an Android app (Android 8 or newer), with notifications for new alerts and chat messages.</p>
+    <ol class="small" style="padding-left:18px;line-height:1.6">
+      <li>On the phone, open <span class="mono">${esc(url)}</span> (use <strong>Copy link</strong> and send it to yourself).</li>
+      <li>Open the downloaded <strong>HostPilot.apk</strong>. Android asks you to allow installing apps from your browser the first time.</li>
+      <li>Open HostPilot and enter this server's address: <span class="mono">${esc(location.origin)}</span>.</li></ol>
+    <p class="small muted">This is the app for technicians. To manage a phone, install the HostPilot <em>Agent</em> from a client's page instead.</p>`,
+  { foot: `<button class="btn" data-action="copy" data-text="${esc(url)}">Copy link</button><a class="btn primary" href="/agent/hostpilot-app.apk">⬇ Download HostPilot.apk</a>` });
+}
 
 // ---------------- reboot / shut down ----------------
 function rebootModal(a, mode = 'restart') {

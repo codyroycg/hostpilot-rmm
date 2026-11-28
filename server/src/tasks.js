@@ -109,7 +109,10 @@ function checkOffline() {
   for (const a of all('SELECT * FROM agents WHERE last_seen < ? AND maintenance=0', cutoff)) {
     if (isPolling(a.id)) continue;
     const mins = Math.round((Date.now() - a.last_seen) / 60000);
-    openAlert(a, 'offline', 'critical', `Device offline for ${mins >= 120 ? Math.round(mins / 60) + ' hours' : mins + ' minutes'}`);
+    // phones doze, lose signal and get switched off far more often: wait at least an hour, and only warn
+    const phone = a.platform === 'android';
+    if (phone && mins < Math.max(60, offline_minutes)) continue;
+    openAlert(a, 'offline', phone ? 'warning' : 'critical', `Device offline for ${mins >= 120 ? Math.round(mins / 60) + ' hours' : mins + ' minutes'}`);
   }
 }
 

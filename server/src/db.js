@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS mobile_devices(
   name TEXT, created_at INTEGER, last_seen INTEGER);
 `);
 addColumn('agents', 'chat_token', 'TEXT');
+addColumn('agents', 'mobile', 'TEXT'); // Android: battery, security posture, carrier, last located position (JSON)
 addColumn('users', 'dashboard', 'TEXT');
 addColumn('agents', 'core_load', 'TEXT');        // JSON [% per logical CPU]
 addColumn('agents', 'device_class', 'TEXT');     // desktop | laptop | server | vm
