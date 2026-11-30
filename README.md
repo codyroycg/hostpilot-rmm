@@ -102,6 +102,7 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
 - **API keys** (user menu → API keys): personal keys for scripts and integrations, `Authorization: Bearer hpk_…`, limited to a role you pick (viewer, tech or admin, never more than your own), with optional expiry and last-used time. Every console action is available through the REST API, for example `GET /api/agents`, `POST /api/tickets`, `POST /api/agents/{id}/task`, `GET /api/alerts`.
 - **Android app for technicians**: the full console in an app (Android 8+), with push-style notifications for new alerts and end-user chat messages, file downloads to the phone's Downloads folder, and uploads from the phone. Download it from the user menu → **Technician app for Android**. See [Android app](#android-app).
 - **Android phones and tablets as managed devices** (Android 8+): the client page's **Android agent (.apk)** link downloads an agent with the server and token built in, so it enrolls itself when opened. The device page shows model, Android version and security patch age, battery level / health / temperature, storage, memory, screen lock, encryption, developer options, USB debugging, root, carrier, network and installed apps, with **Remote control** (see and control the screen), **Unlock**, **Ring** (loud, even on silent), **Locate** (map link), **Lock** and **Send message** buttons. See [Android agent](#android-agent).
+- **pfSense / OPNsense and BusyBox devices** (OpenWrt routers, embedded Linux, minimal Alpine): a small agent in plain `sh` with inventory, live monitoring, alerts, scripts, restart / shut down and self-update. See [pfSense and BusyBox agent](#pfsense-and-busybox-agent).
 
 ## Quick start
 
@@ -117,6 +118,8 @@ Open `http://<server>:8080`, sign in, then:
 2. On the client page, copy the install command:
    - **Windows** (elevated PowerShell): `irm 'https://rmm.example.com/install/windows?token=…' | iex`
    - **Linux** (root): `curl -fsSL 'https://rmm.example.com/install/linux?token=…' | sudo bash`
+   - **pfSense / OPNsense** (Diagnostics → Command Prompt, or SSH option 8): `curl -fsSL 'https://rmm.example.com/install/pfsense?token=…' | sh`
+   - **BusyBox / OpenWrt** (root): `wget -qO- 'https://rmm.example.com/install/busybox?token=…' | sh`
 3. The device appears under **Devices** within about a minute.
 
 ### Production: HTTPS
@@ -236,6 +239,30 @@ Unregister-ScheduledTask HostPilotAgent -Confirm:$false; Unregister-ScheduledTas
 ```bash
 sudo systemctl disable --now hostpilot-agent; sudo rm -rf /opt/hostpilot /etc/systemd/system/hostpilot-agent.service; sudo systemctl daemon-reload
 ```
+
+## pfSense and BusyBox agent
+
+Firewalls and small Linux devices get one agent, `server/agents/posix-agent.sh`. It's written in plain POSIX `sh`, needs only `curl` or `wget`, and uses no bash and no base64. Job scripts are fetched as plain text and results sent back raw. It works out on its own whether it's running on FreeBSD or Linux.
+
+| | pfSense / OPNsense | BusyBox (OpenWrt, embedded, Alpine) |
+|---|---|---|
+| Install | `curl -fsSL '<server>/install/pfsense?token=…' \| sh` | `wget -qO- '<server>/install/busybox?token=…' \| sh` |
+| Installed to | `/usr/local/hostpilot` | `/opt/hostpilot` |
+| Kept running by | `daemon -r`, started at boot from `/usr/local/etc/rc.d/hostpilot_agent.sh` (OPNsense: a boot hook) | procd (OpenWrt), OpenRC, systemd, a BusyBox `inittab` respawn line, or a small loop started from `/etc/rc.local`, whichever the device has |
+| Log and state | `/var/run/hostpilot` | `/tmp/hostpilot` (RAM, which spares the flash) |
+| Device class | Firewall | Appliance |
+
+- **Inventory:** OS (pfSense / OPNsense / OpenWrt release, kernel, BusyBox version), model and serial (SMBIOS, or the router model on OpenWrt), CPU, memory, disks (UFS and ZFS pools on pfSense), addresses, and packages (`pkg`, `opkg`, `apk` or `dpkg`).
+- **Interfaces:** on the Overview, with their pfSense descriptions (WAN, LAN…), VLANs, OpenVPN and WireGuard tunnels, link speed and status.
+- **Traffic:** network traffic is the WAN interface, the one with the default route, so forwarded traffic isn't counted twice.
+- **Monitoring:** CPU (per core), memory, disk and traffic every minute, and the live 2-second view on the Overview.
+- **Services:** watched services (for example `unbound`, `dpinger`, `openvpn` on pfSense, or `dnsmasq`, `dropbear` on OpenWrt) are checked by process name or init script.
+- **Commands and scripts:** the **Run command** tab and the script library, with the `sh` shell only.
+- **Power:** **Reboot** and **Shut down**. pfSense uses its own `/etc/rc.reboot` and `/etc/rc.halt`.
+- **Agent:** self-update and uninstall from the console. `agent.sh --status` shows the connection state on the device.
+- **Not available on these devices:** the file browser, terminal, task manager, OS patching, firewall rules and the connection monitor.
+- **OpenWrt and HTTPS:** OpenWrt's `wget` supports HTTPS from OpenWrt 21.02 on. On older versions run `opkg update && opkg install curl ca-bundle` first.
+- **BusyBox wget without timeouts:** if the device's BusyBox `wget` was built without the timeout option, the agent works without it.
 
 ## Android app
 

@@ -33,11 +33,13 @@ export const SHELLS = {
   powershell: ['windows'],
   cmd: ['windows'],
   bash: ['linux', 'macos'],
-  sh: ['linux', 'macos'],
+  sh: ['linux', 'macos', 'pfsense', 'busybox'],
   zsh: ['macos', 'linux'],
   python: ['windows', 'linux', 'macos'],
 };
-export const PLATFORMS = ['windows', 'linux', 'macos', 'android'];
+// pfsense: pfSense / OPNsense (FreeBSD); busybox: BusyBox-based Linux (OpenWrt, embedded). Both run the POSIX sh agent.
+export const PLATFORMS = ['windows', 'linux', 'macos', 'android', 'pfsense', 'busybox'];
+export const APPLIANCE_PLATFORMS = ['pfsense', 'busybox'];
 
 /** How long after its last check-in a device still counts as online. Phones doze and check in less often while asleep. */
 export const onlineWindow = (a) => (a && a.platform === 'android' ? 20 : 3) * 60 * 1000;

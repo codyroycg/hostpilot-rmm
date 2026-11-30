@@ -291,15 +291,20 @@ function argsBlock(args, platform) {
   if (platform === 'windows') {
     return ['$A = @{}', ...Object.entries(args).map(([k, v]) => `$A['${k}'] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(v)}'))`)].join('\n');
   }
+  // pfSense / BusyBox may have no base64: single-quoted strings are just as safe (nothing inside is expanded)
+  if (APPLIANCE.has(platform)) return Object.entries(args).map(([k, v]) => `A_${k}='${String(v).replace(/'/g, "'\\''")}'`).join('\n');
   const dec = platform === 'macos' ? 'base64 -D' : 'base64 -d'; // macOS (BSD) base64 decodes with -D
   return Object.entries(args).map(([k, v]) => `A_${k}="$(printf '%s' '${b64(v)}' | ${dec})"`).join('\n');
 }
+// pfSense and BusyBox run the POSIX sh agent: only tasks with a <task>.posix.sh template work there
+const APPLIANCE = new Set(['pfsense', 'busybox']);
 
 // macOS: a task uses <task>.mac.sh when present, otherwise the Linux .sh only if it is known to be portable
 const MAC_PORTABLE = new Set(['files.get', 'files.put', 'files.rename', 'files.mkdir', 'hardware.printers', 'net.wake', 'power.reboot', 'power.cancel']);
 function templateFor(task, platform) {
   if (platform === 'windows') return expand(`${task}.ps1`);
   if (platform === 'macos') return expand(`${task}.mac.sh`) ?? (MAC_PORTABLE.has(task) ? expand(`${task}.sh`) : null);
+  if (APPLIANCE.has(platform)) return expand(`${task}.posix.sh`);
   return expand(`${task}.sh`);
 }
 
@@ -318,7 +323,7 @@ export function buildTask(task, platform, rawArgs = {}, opts = {}) {
   const args = def.args(rawArgs || {}, platform);
   const prelude = platform === 'windows' ? PS_PRELUDE : '';
   return {
-    shell: platform === 'windows' ? 'powershell' : 'bash',
+    shell: platform === 'windows' ? 'powershell' : APPLIANCE.has(platform) ? 'sh' : 'bash',
     body: prelude + tpl.replaceAll('#__ARGS__', argsBlock(args, platform)),
     displayBody: prelude + tpl.replaceAll('#__ARGS__', displayBlock(args, def.secret)),
     name: def.title(args),
@@ -329,5 +334,6 @@ export function buildTask(task, platform, rawArgs = {}, opts = {}) {
 
 export const supportsTask = (task, platform) => platform === 'android' ? ANDROID_ONLY.has(task) : ANDROID_ONLY.has(task) ? false
   : platform === 'windows' ? TEMPLATES.has(`${task}.ps1`)
+  : APPLIANCE.has(platform) ? TEMPLATES.has(`${task}.posix.sh`)
   : platform === 'macos' ? TEMPLATES.has(`${task}.mac.sh`) || (MAC_PORTABLE.has(task) && TEMPLATES.has(`${task}.sh`)) : TEMPLATES.has(`${task}.sh`);
 export { base as baseName };

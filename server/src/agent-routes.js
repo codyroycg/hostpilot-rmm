@@ -35,6 +35,7 @@ export const AGENT_FILES = {
   'remote.ps1': loadFile('windows-remote.ps1', false),
   'linux.sh': loadFile('linux-agent.sh', true),
   'macos.sh': loadFile('macos-agent.sh', true),
+  'posix.sh': loadFile('posix-agent.sh', true),   // pfSense / OPNsense and BusyBox
   'tray.exe': loadFile('HostPilotTray.exe', false),
   'tray-linux.py': loadFile('linux-tray.py', true),
 };
@@ -53,11 +54,18 @@ const INSTALLERS = {
   linux: fs.readFileSync(path.join(AGENT_DIR, 'linux-install.sh'), 'utf8').replace(/\r\n/g, '\n'),
   macos: fs.readFileSync(path.join(AGENT_DIR, 'macos-install.sh'), 'utf8').replace(/\r\n/g, '\n'),
 };
+{
+  const posix = fs.readFileSync(path.join(AGENT_DIR, 'posix-install.sh'), 'utf8').replace(/\r\n/g, '\n');
+  INSTALLERS.pfsense = posix.replaceAll('__PLATFORM__', 'pfsense');
+  INSTALLERS.busybox = posix.replaceAll('__PLATFORM__', 'busybox');
+}
 export const AGENT_VERSIONS = {
   windows: AGENT_FILES['windows.ps1'].version,
   linux: AGENT_FILES['linux.sh'].version,
   macos: AGENT_FILES['macos.sh'].version,
   android: androidMeta.versionName || '',
+  pfsense: AGENT_FILES['posix.sh'].version,
+  busybox: AGENT_FILES['posix.sh'].version,
 };
 
 function validToken(token) {
@@ -117,7 +125,7 @@ route('POST', '/api/agent/enroll', (ctx) => {
   const { token, hostname, platform } = ctx.body;
   const t = validToken(token);
   if (!t) throw new HttpError(403, 'Invalid or expired enrollment token');
-  if (!PLATFORMS.includes(platform)) throw new HttpError(400, 'platform must be windows, linux, macos or android');
+  if (!PLATFORMS.includes(platform)) throw new HttpError(400, `platform must be one of ${PLATFORMS.join(', ')}`);
   const id = uuid();
   const secret = randHex(32);
   tx(() => {
@@ -209,6 +217,8 @@ const LAPTOP = new Set([8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32]);
 const SERVER_CHASSIS = new Set([17, 23, 25, 28, 29]);
 function deviceClass({ chassis, virtual, pcType, platform, os, macModel, form }) {
   if (platform === 'android') return form === 'tablet' ? 'tablet' : 'phone';
+  if (platform === 'pfsense') return 'firewall';      // also when virtualised: what matters is that it's the firewall
+  if (platform === 'busybox') return virtual ? 'vm' : 'appliance';
   if (virtual) return 'vm';
   if (platform === 'macos') return /^MacBook/i.test(macModel) ? 'laptop' : /^Xserve/i.test(macModel) ? 'server' : 'desktop';
   if (/server/i.test(os) || chassis.some((c) => SERVER_CHASSIS.has(c)) || pcType === 4 || pcType === 5) return 'server';
@@ -252,6 +262,10 @@ route('POST', '/api/agent/inventory', (ctx) => {
       return { name, version, publisher };
     });
   }
+  return saveSoftware(a, sw);
+});
+
+function saveSoftware(a, sw) {
   try { recordSoftwareChanges(a.id, sw.slice(0, 20000)); } catch (e) { console.error('[history]', e); }
   tx(() => {
     run('DELETE FROM software WHERE agent_id=?', a.id);
@@ -262,7 +276,7 @@ route('POST', '/api/agent/inventory', (ctx) => {
     run('UPDATE agents SET want_inventory=0, inventory_at=? WHERE id=?', Date.now(), a.id);
   });
   return { ok: true, count: sw.length };
-});
+}
 
 route('GET', '/api/agent/poll', async (ctx) => {
   const a = authAgent(ctx);
@@ -292,8 +306,10 @@ route('GET', '/api/agent/poll', async (ctx) => {
       lines.push(`TRAY\t${s.tray_icon ? AGENT_FILES['tray-linux.py'].version : ''}`, `CHAT\t${chatTokenFor(a.id)}`);
     }
     if (wantInv) lines.push('INV\t1');
+    // nobody=1: the POSIX sh agent (no base64 on many BusyBox builds) fetches each script from /api/agent/job/<id>/body
+    const nobody = ctx.query.get('nobody') === '1';
     for (const j of jobs) {
-      lines.push(['JOB', j.id, j.shell, j.timeout, Buffer.from(j.body || '', 'utf8').toString('base64')].join('\t'));
+      lines.push(['JOB', j.id, j.shell, j.timeout, nobody ? '' : Buffer.from(j.body || '', 'utf8').toString('base64')].join('\t'));
     }
     return sendText(ctx.res, 200, lines.join('\n') + '\n');
   }
@@ -307,16 +323,12 @@ route('GET', '/api/agent/poll', async (ctx) => {
     chat_token: a.platform === 'windows' ? chatTokenFor(a.id) : undefined };
 });
 
-route('POST', '/api/agent/result', (ctx) => {
-  const a = authAgent(ctx);
-  const b = ctx.body;
-  const job = get('SELECT id, agent_id, status, shell, body FROM jobs WHERE id=?', String(b.job_id || ''));
+function finishJob(a, jobId, { code, stdout, stderr, timedOut }) {
+  const job = get('SELECT id, agent_id, status, shell, body FROM jobs WHERE id=?', String(jobId || ''));
   if (!job || job.agent_id !== a.id) throw new HttpError(404, 'Unknown job');
   if (job.status === 'cancelled') return { ok: true };
-  const stdout = truncate(b.stdout_b64 != null ? b64(b.stdout_b64) : b.stdout);
-  const stderr = truncate(b.stderr_b64 != null ? b64(b.stderr_b64) : b.stderr);
-  const code = num(b.exit_code);
-  const status = b.timed_out ? 'timeout' : code === 0 ? 'success' : 'failed';
+  stdout = truncate(stdout); stderr = truncate(stderr);
+  const status = timedOut ? 'timeout' : code === 0 ? 'success' : 'failed';
   run('UPDATE jobs SET status=?, exit_code=?, stdout=?, stderr=?, finished_at=? WHERE id=?',
     status, code, stdout, stderr, Date.now(), job.id);
   onJobFinished(job.id);
@@ -325,7 +337,53 @@ route('POST', '/api/agent/result', (ctx) => {
     try { failRemoteSession(JSON.parse(job.body).session, stderr || stdout); } catch { /* not a session body */ }
   }
   return { ok: true };
+}
+
+route('POST', '/api/agent/result', (ctx) => {
+  const a = authAgent(ctx);
+  const b = ctx.body;
+  return finishJob(a, b.job_id, {
+    code: num(b.exit_code), timedOut: !!b.timed_out,
+    stdout: b.stdout_b64 != null ? b64(b.stdout_b64) : b.stdout, stderr: b.stderr_b64 != null ? b64(b.stderr_b64) : b.stderr,
+  });
 });
+
+// ---------- POSIX sh agent (pfSense, BusyBox): plain-text job scripts and raw results, no base64 needed ----------
+
+async function readRaw(req, max) {
+  const chunks = []; let size = 0;
+  for await (const c of req) { size += c.length; if (size > max) throw new HttpError(413, 'Body too large'); chunks.push(c); }
+  return Buffer.concat(chunks);
+}
+
+// the script of a job this device has been handed (claimed by its poll)
+route('GET', '/api/agent/job/:id/body', (ctx) => {
+  const a = authAgent(ctx);
+  const job = get('SELECT agent_id, status, body FROM jobs WHERE id=?', ctx.params.id);
+  if (!job || job.agent_id !== a.id || job.status !== 'running') throw new HttpError(404, 'Unknown job');
+  sendText(ctx.res, 200, job.body || '');
+});
+
+// body = stderr bytes followed by stdout bytes; ?err_bytes says where stderr ends
+route('POST', '/api/agent/result-raw', async (ctx) => {
+  const a = authAgent(ctx);
+  const buf = await readRaw(ctx.req, 4 * 1024 * 1024);
+  const q = ctx.query;
+  const eb = Math.min(buf.length, clampInt(q.get('err_bytes'), 0, buf.length, 0));
+  const r = finishJob(a, q.get('job_id'), {
+    code: num(q.get('exit_code')), timedOut: q.get('timed_out') === '1' || q.get('timed_out') === 'true',
+    stderr: buf.subarray(0, eb).toString('utf8'), stdout: buf.subarray(eb).toString('utf8'),
+  });
+  sendText(ctx.res, 200, JSON.stringify(r), 'application/json');
+}, { raw: true });
+
+// software list as text: one "name<TAB>version<TAB>publisher" per line
+route('POST', '/api/agent/inventory-raw', async (ctx) => {
+  const a = authAgent(ctx);
+  const text = (await readRaw(ctx.req, 16 * 1024 * 1024)).toString('utf8');
+  const sw = text.split('\n').filter(Boolean).map((l) => { const [name, version, publisher] = l.replace(/\r$/, '').split('\t'); return { name, version, publisher }; });
+  sendText(ctx.res, 200, JSON.stringify(saveSoftware(a, sw)), 'application/json');
+}, { raw: true });
 
 // ---------- file transfers (device side; authorised by the per-transfer token) ----------
 
@@ -398,6 +456,11 @@ route('GET', '/download/:token/:file', (ctx) => {
       type = 'application/vnd.android.package-archive';
       break;
     }
+    case 'hostpilot-install-pfsense.sh':
+    case 'hostpilot-install-busybox.sh':
+      buf = Buffer.from(INSTALLERS[ctx.params.file.includes('pfsense') ? 'pfsense' : 'busybox'].replaceAll('__SERVER_URL__', server).replaceAll('__TOKEN__', token));
+      type = 'text/x-shellscript';
+      break;
     case 'hostpilot-install-macos.sh':
       buf = Buffer.from(INSTALLERS.macos.replaceAll('__SERVER_URL__', server).replaceAll('__TOKEN__', token));
       type = 'text/x-shellscript';

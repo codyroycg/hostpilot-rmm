@@ -12,7 +12,8 @@ function autoUpdateScan() {
   const { update_scan_hours } = getSettings();
   if (!update_scan_hours) return;
   const cutoff = Date.now() - update_scan_hours * 3600000;
-  const due = all(`SELECT id, hostname, platform FROM agents a WHERE (updates_checked_at IS NULL OR updates_checked_at < ?)
+  // only platforms with an update scan (pfSense / BusyBox have none, and would otherwise be picked every time)
+  const due = all(`SELECT id, hostname, platform FROM agents a WHERE platform IN ('windows','linux','macos') AND (updates_checked_at IS NULL OR updates_checked_at < ?)
                    AND last_seen > ? AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.agent_id=a.id
                    AND j.task IN ('updates.scan','updates.install') AND (j.status IN ('queued','running') OR j.created_at > ?))
                    LIMIT 10`, cutoff, Date.now() - 3 * 60000, Date.now() - 6 * 3600000);

@@ -146,7 +146,8 @@ function presentAgent(a) {
     core_load: json(a.core_load, null),
     services: json(a.services, []),
     mobile: json(mobile, null),
-    device_class: a.device_class || (a.platform === 'android' ? 'phone' : a.platform === 'linux' || /server/i.test(a.os_name || '') ? 'server' : 'desktop'),
+    device_class: a.device_class || (a.platform === 'android' ? 'phone' : a.platform === 'pfsense' ? 'firewall' : a.platform === 'busybox' ? 'appliance'
+      : a.platform === 'linux' || /server/i.test(a.os_name || '') ? 'server' : 'desktop'),
     net_ifaces: a.net_ifaces ? JSON.parse(a.net_ifaces) : null,
     ip_addrs: a.ip_addrs ? JSON.parse(a.ip_addrs) : [],
     disks,
@@ -221,7 +222,7 @@ route('GET', '/api/dashboard', (ctx) => {
   // servers vs workstations (Windows Server editions and Linux hosts count as servers)
   const worst = new Map(all(`SELECT agent_id, MAX(CASE WHEN severity='critical' THEN 2 ELSE 1 END) AS lvl FROM alerts
                               WHERE status IN ('open','ack') GROUP BY agent_id`).map((x) => [x.agent_id, x.lvl]));
-  const isServer = (a) => a.platform === 'linux' || /server/i.test(a.os_name || '');
+  const isServer = (a) => ['linux', 'pfsense', 'busybox'].includes(a.platform) || /server/i.test(a.os_name || '');
   const group = (list) => {
     const failing = count(list, (a) => worst.get(a.id) === 2);
     const warning = count(list, (a) => worst.get(a.id) === 1);
@@ -249,6 +250,7 @@ route('GET', '/api/dashboard', (ctx) => {
       devices: agents.length, online: online.length, offline: agents.length - online.length,
       maintenance: count(agents, (a) => a.maintenance), with_alerts: count(agents, (a) => a.open_alerts > 0),
       windows: count(agents, (a) => a.platform === 'windows'), linux: count(agents, (a) => a.platform === 'linux'), macos: count(agents, (a) => a.platform === 'macos'), android: count(agents, (a) => a.platform === 'android'),
+      pfsense: count(agents, (a) => a.platform === 'pfsense'), busybox: count(agents, (a) => a.platform === 'busybox'),
       clients: clients.length, unassigned,
       open_alerts: alertRows.length, critical_alerts: count(alertRows, (a) => a.severity === 'critical'),
       users: get('SELECT COUNT(*) AS n FROM users').n, scripts: get('SELECT COUNT(*) AS n FROM scripts').n,
@@ -280,8 +282,8 @@ route('GET', '/api/dashboard', (ctx) => {
     agents: { current: agents.length - outdated.length, outdated: outdated.length, offline: count(agents, (a) => !a.online) },
     servers, workstations,
     net_devices: all('SELECT type, COUNT(*) AS n, SUM(online) AS online FROM net_devices GROUP BY type'),
-    device_classes: ['desktop', 'laptop', 'server', 'vm', 'phone', 'tablet'].map((c) => ({ class: c, n: count(agents, (a) => a.device_class === c), online: count(agents, (a) => a.device_class === c && a.online) }))
-      .filter((c) => c.n || !['phone', 'tablet'].includes(c.class)), // phones/tablets only once there are some
+    device_classes: ['desktop', 'laptop', 'server', 'vm', 'phone', 'tablet', 'firewall', 'appliance'].map((c) => ({ class: c, n: count(agents, (a) => a.device_class === c), online: count(agents, (a) => a.device_class === c && a.online) }))
+      .filter((c) => c.n || !['phone', 'tablet', 'firewall', 'appliance'].includes(c.class)), // these only once there are some
     compliance: (() => {
       const pols = all('SELECT * FROM policies WHERE enabled=1');
       const s = { policies: pols.length, compliant: 0, non_compliant: 0, not_checked: 0 };
