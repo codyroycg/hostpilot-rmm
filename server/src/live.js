@@ -46,13 +46,17 @@ export async function liveSample(ctx) {
   let body = '';
   for await (const c of ctx.req) { body += c; if (body.length > 4000) break; }
   if (Date.now() > s.until) { sessions.delete(ctx.params.id); return 'stop'; }
-  // "cpu mem disk rx tx [core0,core1,…]" — rx/tx may be "-" when unknown
-  const [cpu, mem, disk, rx, tx, coreList] = body.trim().split(/\s+/);
+  // "cpu mem disk rx tx [core0,core1,…] [MHz] [MHz0,MHz1,…]" — any field may be "-" when unknown
+  const [cpu, mem, disk, rx, tx, coreList, freq, freqList] = body.trim().split(/\s+/);
   const cores = coreList && coreList !== '-' ? coreList.split(',').slice(0, 512).map(num).filter((v) => v != null) : null;
+  const mhz = (v) => { const n = Math.round(Number(v)); return Number.isFinite(n) && n > 0 && n < 20000 ? n : 0; };
+  const coreFreq = freqList && freqList !== '-' ? freqList.split(',').slice(0, 512).map(mhz) : null;
+  const avgFreq = mhz(freq) || (coreFreq?.some((v) => v) ? Math.round(coreFreq.filter((v) => v).reduce((x, y) => x + y, 0) / coreFreq.filter((v) => v).length) : 0);
   const now = Date.now();
   s.lastSample = now;
   const rate = (v) => { const n = Number(v); return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : null; };
-  s.samples.push({ ts: now, cpu: num(cpu), mem: num(mem), disk: num(disk), net_rx: rate(rx), net_tx: rate(tx), ...(cores?.length ? { cores } : {}) });
+  s.samples.push({ ts: now, cpu: num(cpu), mem: num(mem), disk: num(disk), net_rx: rate(rx), net_tx: rate(tx), ...(cores?.length ? { cores } : {}),
+    ...(avgFreq ? { freq: avgFreq } : {}), ...(coreFreq?.some((v) => v) ? { core_freq: coreFreq } : {}) });
   while (s.samples.length && s.samples[0].ts < now - KEEP_MS) s.samples.shift();
   return 'ok';
 }

@@ -97,6 +97,13 @@ function meter(v) {
   const cls = v >= 90 ? 'bad' : v >= 75 ? 'warn' : '';
   return `<div class="meter"><div class="bar ${cls}"><span style="width:${Math.min(100, v)}%"></span></div><span class="n">${Math.round(v)}%</span></div>`;
 }
+/** Memory meter plus "6.2 GB used of 16.0 GB" when the device's RAM size is known. */
+function memMeter(pct, total) {
+  if (pct == null || !total) return meter(pct);
+  const used = (total * pct) / 100;
+  const gb = (b) => `${(b / 1024 ** 3).toFixed(1)} GB`;
+  return `${meter(pct)}<div class="small muted">${gb(used)} used of ${gb(total)} · ${gb(total - used)} free</div>`;
+}
 
 const ICONS = {
   windows: '<svg viewBox="0 0 24 24" fill="#38bdf8"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>',
@@ -153,6 +160,16 @@ function fmtBits(bps) {
   while (bps >= 1000 && i < u.length - 1) { bps /= 1000; i++; }
   return `${bps.toFixed(bps >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
 }
+/** bytes/second → "12.34 Mbps" (always two decimals, for the live speed readout). */
+function fmtSpeed(bytesPerSec) {
+  if (bytesPerSec == null || isNaN(bytesPerSec)) return '—';
+  const u = ['bps', 'Kbps', 'Mbps', 'Gbps', 'Tbps'];
+  let i = 0, v = Number(bytesPerSec) * 8;
+  while (v >= 1000 && i < u.length - 1) { v /= 1000; i++; }
+  return `${v.toFixed(2)} ${u[i]}`;
+}
+/** MHz → "3.42 GHz" (or "800 MHz" below 1 GHz). */
+const fmtFreq = (mhz) => (mhz == null || !(mhz > 0) ? '—' : mhz >= 1000 ? `${(mhz / 1000).toFixed(2)} GHz` : `${Math.round(mhz)} MHz`);
 const niceCeil = (v) => { const p = 10 ** Math.floor(Math.log10(v)); return [1, 2, 5, 10].map((m) => m * p).find((n) => n >= v); };
 
 /** rows: [{ts, key: value}]; percent series by default, or { rate: true } for bytes/second (auto-scaled). */
@@ -822,9 +839,12 @@ function netDeviceModal(d, onSaved) {
 // ---------------- device class, per-core CPU ----------------
 const CLASS_INFO = { desktop: ['Desktop', WC.pink], laptop: ['Laptop', WC.purple], server: ['Server', WC.blue], vm: ['Virtual machine', WC.teal], phone: ['Phone', WC.green], tablet: ['Tablet', WC.olive] };
 const classBadge = (c) => { const [l, col] = CLASS_INFO[c] || CLASS_INFO.desktop; return `<span class="badge" style="color:${col};border-color:${col}55">${l}</span>`; };
-function coreGrid(loads) {
+/** Per-core load bars; with freqs (MHz per core) each core also shows its clock in GHz. */
+function coreGrid(loads, freqs = null) {
   const color = (v) => (v >= 90 ? 'var(--bad)' : v >= 70 ? 'var(--warn)' : 'var(--ok)');
-  return `<div class="cores">${loads.map((v, i) => `<div class="core" title="CPU ${i}: ${v}%"><div class="core-bar"><span style="height:${Math.max(2, v)}%;background:${color(v)}"></span></div><div class="core-n">${v}</div></div>`).join('')}</div>`;
+  const f = (i) => (freqs && freqs[i] > 0 ? freqs[i] : null);
+  return `<div class="cores${freqs ? ' with-freq' : ''}">${loads.map((v, i) => `<div class="core" title="CPU ${i}: ${v}%${f(i) ? ` · ${fmtFreq(f(i))}` : ''}"><div class="core-bar"><span style="height:${Math.max(2, v)}%;background:${color(v)}"></span></div><div class="core-n">${v}</div>${freqs ? `<div class="core-f">${f(i) ? (f(i) / 1000).toFixed(1) : '–'}</div>` : ''}</div>`).join('')}</div>`
+    + (freqs ? '<div class="small muted" style="margin-top:4px">Top: load % · bottom: clock in GHz</div>' : '');
 }
 
 // ---------------- task manager: processes & services ----------------
@@ -906,6 +926,142 @@ async function devTaskManager(el, a) {
     toast(j.stdout.trim()); await load();
   }));
   await load();
+}
+
+// ---------------- network connection monitor ----------------
+const CONN_PORTS = { 20: 'FTP data', 21: 'FTP', 22: 'SSH', 23: 'Telnet', 25: 'SMTP', 53: 'DNS', 67: 'DHCP', 80: 'HTTP', 88: 'Kerberos', 110: 'POP3', 123: 'NTP', 135: 'RPC',
+  139: 'NetBIOS', 143: 'IMAP', 389: 'LDAP', 443: 'HTTPS', 445: 'SMB', 465: 'SMTPS', 587: 'SMTP', 636: 'LDAPS', 853: 'DNS over TLS', 993: 'IMAPS', 995: 'POP3S',
+  1433: 'SQL Server', 1723: 'PPTP', 3306: 'MySQL', 3389: 'RDP', 5060: 'SIP', 5222: 'XMPP', 5228: 'Google push', 5432: 'PostgreSQL', 5900: 'VNC', 5985: 'WinRM',
+  5986: 'WinRM (HTTPS)', 6379: 'Redis', 8080: 'HTTP alt', 8443: 'HTTPS alt', 27017: 'MongoDB' };
+const CONN_DIR = { out: ['↗ Outbound', 'info'], in: ['↙ Inbound', 'warn'], listen: ['◉ Listening', 'muted'] };
+const connState = (s) => {
+  const k = String(s || '').toLowerCase().replace(/[^a-z]/g, '');
+  return { estab: 'Established', established: 'Established', synsent: 'Connecting', synrecv: 'Connecting', synreceived: 'Connecting', listen: 'Listening',
+    timewait: 'Closed', closewait: 'Closing', finwait: 'Closing', finwaitone: 'Closing', finwaittwo: 'Closing', lastack: 'Closing', closing: 'Closing' }[k.replace(/\d/g, '')] || s || '';
+};
+const hostPort = (h, p) => `${h.includes(':') ? `[${h}]` : h}:${p}`;
+
+async function devConnections(el, a) {
+  if (!['windows', 'linux', 'macos'].includes(a.platform)) { el.innerHTML = '<div class="card muted">Connection monitoring is available for Windows, Linux and macOS devices.</div>'; return; }
+  let view = a.online ? 'open' : 'log', dir = 'conn', q = '', range = '24', data = null, logRows = [], more = false, summary = null, lastWatch = 0;
+  el.innerHTML = `<div class="card" style="margin-bottom:12px"><div class="row" style="justify-content:space-between;gap:12px">
+      <div><div id="nc-status" class="small">…</div><div id="nc-stats" class="small muted" style="margin-top:4px"></div></div>
+      ${can('tech') ? `<label class="row small" style="margin:0;gap:8px;cursor:pointer" title="Keeps a sampler running on the device all the time, so every connection is documented even when nobody has this page open">
+        <input type="checkbox" id="nc-logging"${a.netmon ? ' checked' : ''}> Log connections around the clock</label>` : ''}</div></div>
+    <div class="toolbar"><div class="seg"><button class="btn sm" data-v="open">Open now</button><button class="btn sm" data-v="log">Connection log</button><button class="btn sm" data-v="summary">Top 24 h</button></div>
+      <input type="search" id="nc-q" placeholder="Filter: program, IP, host name, port…">
+      <select id="nc-dir" style="width:auto"><option value="conn">Connections</option><option value="out">Outbound only</option><option value="in">Inbound only</option><option value="listen">Listening ports</option><option value="">Everything</option></select>
+      <select id="nc-range" style="width:auto"><option value="1">Last hour</option><option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option><option value="0">Everything kept</option></select>
+      <span class="grow"></span><button class="btn sm" id="nc-csv" title="Download the connection log for the chosen range as a spreadsheet (CSV)">Export CSV</button></div>
+    <div class="card flush"><div class="table-wrap" id="nc-body"><div class="empty muted" style="padding:28px;text-align:center">Loading…</div></div></div>
+    <p class="small muted">Lists TCP connections and listening ports every 2 seconds and records each new one with the program that made it. Traffic inside the device (loopback) is left out.
+      A connection that opens and closes between two samples can still be missed, though most are caught in their closing state.${a.platform === 'windows' ? '' : ' Runs as root.'}</p>`;
+
+  const remoteCell = (r) => r.dir === 'listen' ? `<span class="muted">—</span>`
+    : `${r.rhost ? `<strong>${esc(r.rhost)}</strong><div class="small muted mono">${esc(hostPort(r.raddr, r.rport))}</div>` : `<span class="mono">${esc(hostPort(r.raddr, r.rport))}</span>`}`
+      + (CONN_PORTS[r.rport] && r.dir === 'out' ? ` <span class="small muted">${CONN_PORTS[r.rport]}</span>` : '');
+  const localCell = (r) => `<span class="mono small">${esc(hostPort(r.laddr, r.lport))}</span>${CONN_PORTS[r.lport] && r.dir !== 'out' ? ` <span class="small muted">${CONN_PORTS[r.lport]}</span>` : ''}`;
+  const progCell = (r) => r.process ? `<strong>${esc(r.process)}</strong>${r.pid ? ` <span class="small muted">PID ${r.pid}</span>` : ''}${r.path ? `<div class="small muted mono" title="${esc(r.path)}">${esc(r.path.length > 60 ? '…' + r.path.slice(-59) : r.path)}</div>` : ''}`
+    : '<span class="muted" title="The connection was first seen after its program had already closed it">(closed before seen)</span>';
+  const dirCell = (r) => badge(...(CONN_DIR[r.dir] || [r.dir, 'muted']));
+
+  const drawStatus = () => {
+    const m = data?.monitor;
+    if (!m) return;
+    $('#nc-status').innerHTML = !a.online ? `${badge('offline', 'bad')} The device is offline. The saved log is below.`
+      : m.receiving ? `<span class="live-dot"></span><strong>Monitoring live</strong> <span class="muted">· last update ${fmtAgo(m.last_post)}</span>`
+      : m.active ? '<span class="muted">Starting the monitor on the device… (usually a few seconds)</span>'
+      : '<span class="muted">The monitor isn\'t running.</span>';
+    if (summary) $('#nc-stats').textContent = `${summary.hour} new connection(s) in the last hour · ${summary.day} in 24 hours · ${summary.total} logged${summary.oldest ? ` since ${fmtDate(summary.oldest)}` : ''} · kept ${summary.retention_days} days`;
+  };
+  const draw = () => {
+    el.querySelectorAll('[data-v]').forEach((b) => b.classList.toggle('primary', b.dataset.v === view));
+    $('#nc-range').classList.toggle('hidden', view !== 'log');
+    $('#nc-dir').classList.toggle('hidden', view === 'summary');
+    $('#nc-q').classList.toggle('hidden', view === 'summary');
+    drawStatus();
+    const now = data?.now || Date.now();
+    if (view === 'open') {
+      const rows = data?.rows || [];
+      const stale = data && !data.monitor.receiving;
+      $('#nc-body').innerHTML = `<table><thead><tr><th>Since</th><th>Direction</th><th>Program</th><th>Remote</th><th>Local</th><th>State</th></tr></thead><tbody>
+        ${rows.map((r) => `<tr class="${now - r.first_seen < 2500 ? 'conn-new' : ''}"><td class="small nowrap" title="${fmtDate(r.first_seen)}">${fmtAgo(r.first_seen)}</td><td>${dirCell(r)}</td>
+          <td>${progCell(r)}</td><td>${remoteCell(r)}</td><td>${localCell(r)}</td><td class="small muted">${esc(connState(r.state))}</td></tr>`).join('')
+          || `<tr><td colspan="6" class="empty">${stale ? 'Waiting for the device…' : 'No open connections match'}</td></tr>`}</tbody></table>
+        ${stale && rows.length ? '<div class="small muted" style="padding:8px 12px">These were open the last time the monitor reported; they may have changed since.</div>' : ''}`;
+    } else if (view === 'log') {
+      $('#nc-body').innerHTML = `<table><thead><tr><th>Opened</th><th>Direction</th><th>Program</th><th>Remote</th><th>Local</th><th>Lasted</th></tr></thead><tbody>
+        ${logRows.map((r) => `<tr class="${now - r.first_seen < 6000 ? 'conn-new' : ''}"><td class="small nowrap">${fmtDate(r.first_seen)}</td><td>${dirCell(r)}</td>
+          <td>${progCell(r)}</td><td>${remoteCell(r)}</td><td>${localCell(r)}</td>
+          <td class="small nowrap">${r.ended_at ? fmtDur(r.ended_at - r.first_seen) : badge('open', 'ok')}</td></tr>`).join('')
+          || '<tr><td colspan="6" class="empty">No connections logged in this range</td></tr>'}</tbody></table>
+        ${more ? '<div style="padding:10px;text-align:center"><button class="btn sm" id="nc-more">Load older</button></div>' : ''}`;
+    } else {
+      const s = summary;
+      $('#nc-body').innerHTML = !s ? '<div class="empty muted" style="padding:28px">Loading…</div>' : `<div style="padding:12px;display:grid;gap:20px">
+        <div style="min-width:0"><h3>Most contacted (outbound)</h3><div class="table-wrap"><table><thead><tr><th>Remote</th><th>Port</th><th class="right">Connections</th><th>Programs</th></tr></thead><tbody>
+          ${s.top_remote.map((t) => `<tr><td>${esc(t.remote)}</td><td class="small">${t.rport}${CONN_PORTS[t.rport] ? ` <span class="muted">${CONN_PORTS[t.rport]}</span>` : ''}</td><td class="right">${t.n}</td>
+            <td class="small muted">${esc((t.procs || '').split(',').filter(Boolean).slice(0, 4).join(', '))}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Nothing yet</td></tr>'}</tbody></table></div></div>
+        <div style="min-width:0"><h3>Busiest programs</h3><div class="table-wrap"><table><thead><tr><th>Program</th><th class="right">Connections</th><th class="right">Distinct remotes</th></tr></thead><tbody>
+          ${s.top_process.map((t) => `<tr><td><strong>${esc(t.process)}</strong></td><td class="right">${t.n}</td><td class="right">${t.remotes}</td></tr>`).join('') || '<tr><td colspan="3" class="empty">Nothing yet</td></tr>'}</tbody></table></div></div></div>`;
+    }
+  };
+  const params = (extra = {}) => new URLSearchParams({ dir, q, ...extra }).toString();
+  const rangeFrom = () => (range === '0' ? 0 : Date.now() - Number(range) * 3600_000);
+  const load = async ({ withSummary = false } = {}) => {
+    if (a.online && Date.now() - lastWatch > 10_000) { lastWatch = Date.now(); await api('POST', `/api/agents/${a.id}/connections/watch`).catch(() => {}); }
+    const sum = withSummary || view === 'summary' || !summary ? '&summary=1' : '';
+    if (view === 'log') {
+      const r = await api('GET', `/api/agents/${a.id}/connections?view=log&${params({ from: rangeFrom() })}${sum}`);
+      data = r; logRows = r.rows; more = r.more;
+      if (r.summary) summary = r.summary;
+    } else {
+      const r = await api('GET', `/api/agents/${a.id}/connections?view=open&${params()}${sum}`);
+      data = r;
+      if (r.summary) summary = r.summary;
+    }
+    if (!$('#nc-body')) return; // navigated away
+    draw();
+  };
+  el.querySelectorAll('[data-v]').forEach((b) => b.addEventListener('click', guard(async () => { view = b.dataset.v; draw(); await load({ withSummary: view === 'summary' }); })));
+  let qTimer = null;
+  $('#nc-q').addEventListener('input', (e) => { q = e.target.value.trim(); clearTimeout(qTimer); qTimer = setTimeout(guard(load), 300); });
+  $('#nc-dir').addEventListener('change', guard(async (e) => { dir = e.target.value; await load(); }));
+  $('#nc-range').addEventListener('change', guard(async (e) => { range = e.target.value; await load(); }));
+  $('#nc-body').addEventListener('click', guard(async (e) => {
+    if (!e.target.closest('#nc-more')) return;
+    const r = await api('GET', `/api/agents/${a.id}/connections?view=log&${params({ from: rangeFrom(), before: logRows[logRows.length - 1].id })}`);
+    logRows = logRows.concat(r.rows); more = r.more; draw();
+  }));
+  $('#nc-logging')?.addEventListener('change', guard(async (e) => {
+    const on = e.target.checked;
+    try {
+      await api('PUT', `/api/agents/${a.id}/connections/logging`, { enabled: on });
+      a.netmon = on ? 1 : 0;
+      toast(on ? `Every connection on ${a.hostname} is now logged around the clock` : 'Around-the-clock logging is off. The monitor still runs while this page is open.');
+    } catch (err) { e.target.checked = !on; throw err; }
+  }));
+  $('#nc-csv').addEventListener('click', guard(async () => {
+    const r = await api('GET', `/api/agents/${a.id}/connections?view=log&limit=5000&${params({ from: rangeFrom() })}`);
+    const cell = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const iso = (t) => (t ? new Date(t).toISOString() : '');
+    const lines = [['opened', 'closed', 'duration_s', 'direction', 'program', 'pid', 'path', 'remote_host', 'remote_ip', 'remote_port', 'local_ip', 'local_port', 'protocol', 'first_state'].join(',')]
+      .concat(r.rows.map((x) => [iso(x.first_seen), iso(x.ended_at), x.ended_at ? Math.round((x.ended_at - x.first_seen) / 1000) : '', x.dir, x.process, x.pid, x.path, x.rhost, x.raddr, x.dir === 'listen' ? '' : x.rport,
+        x.laddr, x.lport, x.proto, x.state].map(cell).join(',')));
+    const url = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv' }));
+    const link = Object.assign(document.createElement('a'), { href: url, download: `connections-${a.hostname}-${new Date().toISOString().slice(0, 10)}.csv` });
+    document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast(`Exported ${r.rows.length} connection(s)${r.more ? ' (the newest 5000; pick a shorter range for the rest)' : ''}`);
+  }));
+  draw();
+  await load({ withSummary: true });
+  let ticks = 0;
+  every(2000, async () => {
+    ticks++;
+    if (view === 'open') return load({ withSummary: ticks % 15 === 0 });
+    if (view === 'log' && $('#nc-body') && !logRows.some((_, i) => i >= 300)) { if (ticks % 3 === 0) return load({ withSummary: ticks % 15 === 0 }); }
+    else if (a.online && Date.now() - lastWatch > 10_000) { lastWatch = Date.now(); await api('POST', `/api/agents/${a.id}/connections/watch`).catch(() => {}); }
+  });
 }
 
 // ---------------- registry editor (Windows) ----------------
@@ -1338,7 +1494,7 @@ async function pageDevice(view, id, tab = 'overview') {
   const a = await api('GET', `/api/agents/${id}`);
   const win = a.platform === 'windows';
   if (a.platform === 'android') return pageAndroid(view, a, tab);
-  const tabs = [['overview', 'Overview'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ...(win ? [['registry', 'Registry']] : []),
+  const tabs = [['overview', 'Overview'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
     ['updates', 'Updates'], ['software', 'Software'], ['users', 'Users'], ['hardware', 'Hardware'], ['firewall', 'Firewall'], ['compliance', 'Compliance'],
     ...(win || a.platform === 'linux' ? [['chat', 'Chat']] : []), ...(win ? [['screenshots', 'Screenshots']] : []), ['history', 'History'], ['jobs', 'Script history'], ['alerts', 'Alerts'],
     ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']];
@@ -1358,7 +1514,7 @@ async function pageDevice(view, id, tab = 'overview') {
   const el = $('#tab');
   const fn = {
     overview: devOverview, terminal: devTerminal, files: devFiles, updates: devUpdates, software: devSoftware, users: devUsers,
-    hardware: devHardware, firewall: devFirewall, tasks: devTaskManager, registry: devRegistry, compliance: devCompliance, chat: devChat,
+    hardware: devHardware, firewall: devFirewall, tasks: devTaskManager, connections: devConnections, registry: devRegistry, compliance: devCompliance, chat: devChat,
     jobs: devJobs, alerts: devAlerts, settings: devSettings, history: devHistory, screenshots: devScreenshots, tickets: devTickets, docs: devDocs,
   }[tab] || devOverview;
   await fn(el, a);
@@ -1521,8 +1677,9 @@ async function devOverview(el, a) {
     </dl></div>
     <div class="card"><div class="row" style="justify-content:space-between;margin-bottom:12px"><h3 style="margin:0">Utilization</h3><span id="ov-live" class="small muted"></span></div>
       <dl class="kv">${kv('CPU', `<div id="ov-cpu">${meter(a.cpu_pct)}</div>`)}
-      ${Array.isArray(a.core_load) && a.core_load.length ? kv(`Per core <span class="small muted">(${a.core_load.length})</span>`, `<div id="ov-cores">${coreGrid(a.core_load)}</div>`) : ''}
-      ${kv('Memory', `<div id="ov-mem">${meter(a.mem_pct)}</div>`)}${kv('Uptime', a.boot_time ? fmtDur(Date.now() - a.boot_time) : '')}
+      ${a.online ? kv('Frequency', '<div id="ov-freq" class="muted">Waiting for live data…</div>') : ''}
+      ${(Array.isArray(a.core_load) && a.core_load.length) || a.online ? kv(`Per core <span class="small muted" id="ov-cores-n">${a.core_load?.length ? `(${a.core_load.length})` : ''}</span>`, `<div id="ov-cores">${a.core_load?.length ? coreGrid(a.core_load) : '<span class="muted">—</span>'}</div>`) : ''}
+      ${kv('Memory', `<div id="ov-mem">${memMeter(a.mem_pct, a.ram_total)}</div>`)}${kv('Uptime', a.boot_time ? fmtDur(Date.now() - a.boot_time) : '')}
       ${(a.disks || []).map((d) => {
         const bar = `${meter(d.total ? ((d.total - d.free) / d.total) * 100 : null)}<div class="small muted">${fmtBytes(d.free)} free of ${fmtBytes(d.total)}</div>`;
         return kv(esc(d.mount), can('tech') ? `<a class="meter-link" href="#/devices/${a.id}/files" data-action="open-drive" data-id="${a.id}" data-path="${esc(drivePath(a, d.mount))}" title="Browse ${esc(d.mount)} in Files">${bar}</a>` : bar);
@@ -1533,7 +1690,10 @@ async function devOverview(el, a) {
       : '<div class="small muted">No services are monitored on this device. Add them in Settings (all devices), on this device\'s Settings tab, or with a "Service running" policy rule. You get an alert when a monitored service stops.</div>'}</div>
     <div class="card" id="ov-assign"><h3>Contact, roles & patching</h3><div class="muted small">Loading…</div></div>
     ${chartCard('perf', 'Performance', a.online)}
-    ${chartCard('net', 'Network traffic', a.online)}
+    ${chartCard('net', 'Network traffic', a.online, `<div class="net-now" id="net-now">
+      <div><div class="l"><span style="color:var(--c4)">↓</span> Download</div><div class="v" id="net-rx">${a.online ? '…' : '—'}</div></div>
+      <div><div class="l"><span style="color:var(--c5)">↑</span> Upload</div><div class="v" id="net-tx">${a.online ? '…' : '—'}</div></div>
+      <div class="l" id="net-now-note" style="align-self:flex-end">${a.online ? 'Current speed, updated every 2 seconds' : 'Device is offline'}</div></div>`)}
     ${a.notes ? `<div class="card"><h3>Notes</h3><div style="white-space:pre-wrap">${esc(a.notes)}</div></div>` : ''}
   </div>`;
   const perf = chartPanel(a, 'perf', [['cpu', 'CPU', 'var(--c1)'], ['mem', 'Memory', 'var(--c2)'], ['disk', 'Fullest disk', 'var(--c3)']]);
@@ -1564,9 +1724,21 @@ function liveUtilization(a) {
     lastTs = s.ts;
     tag.innerHTML = '<span class="live-dot"></span>Live';
     if (s.cpu != null) $('#ov-cpu').innerHTML = meter(s.cpu);
-    if (s.mem != null) $('#ov-mem').innerHTML = meter(s.mem);
+    if (s.mem != null) $('#ov-mem').innerHTML = memMeter(s.mem, a.ram_total);
+    const freq = $('#ov-freq');
+    if (freq) {
+      const cf = (s.core_freq || []).filter((v) => v > 0);
+      freq.className = s.freq ? '' : 'muted';
+      freq.innerHTML = s.freq
+        ? `<strong style="font-size:16px">${fmtFreq(s.freq)}</strong>${cf.length > 1 ? ` <span class="small muted">average · cores ${fmtFreq(Math.min(...cf))} – ${fmtFreq(Math.max(...cf))}</span>` : ''}`
+        : 'Not reported by this device';
+    }
     const cores = $('#ov-cores');
-    if (cores && Array.isArray(s.cores) && s.cores.length) cores.innerHTML = coreGrid(s.cores.map((v) => Math.round(v)));
+    if (cores && Array.isArray(s.cores) && s.cores.length) {
+      cores.innerHTML = coreGrid(s.cores.map((v) => Math.round(v)), s.core_freq?.length === s.cores.length ? s.core_freq : null);
+      $('#ov-cores-n').textContent = `(${s.cores.length})`;
+    }
+    if ($('#net-rx')) { $('#net-rx').textContent = fmtSpeed(s.net_rx); $('#net-tx').textContent = fmtSpeed(s.net_tx); }
   };
   const safe = () => tick().catch(() => {}); // a hiccup shouldn't toast every 2 s
   const timer = setInterval(safe, 2000);
@@ -1575,9 +1747,9 @@ function liveUtilization(a) {
 }
 
 /** Range defaults to live while the device is online (live needs the device), otherwise 24 hours. */
-const chartCard = (id, title, live = false) => `<div class="card"><div class="row" style="justify-content:space-between;margin-bottom:8px"><h3 style="margin:0">${title}</h3>
+const chartCard = (id, title, live = false, extra = '') => `<div class="card"><div class="row" style="justify-content:space-between;margin-bottom:8px"><h3 style="margin:0">${title}</h3>
   <select id="${id}-range" style="width:auto"><option value="live"${live ? ' selected' : ''}>1 minute (live)</option><option value="1">1 hour</option><option value="24"${live ? '' : ' selected'}>24 hours</option><option value="168">7 days</option></select></div>
-  <div id="${id}-chart" class="muted">Loading…</div></div>`;
+  ${extra}<div id="${id}-chart" class="muted">Loading…</div></div>`;
 
 /** Wires a chartCard: history from /metrics, or live 2-second samples (shared device sampler) for "1 minute". */
 function chartPanel(a, id, series, { rate = false } = {}) {
@@ -2810,7 +2982,7 @@ async function pageSettings(view) {
   view.innerHTML = `<div class="page-head"><h1>Settings</h1></div><div class="grid cols-2">
     ${admin ? `<form class="card" id="set-form"><h2>Monitoring & alerting</h2>
       <div class="form-grid">${num('cpu_threshold', 'CPU alert %', '3-check average; 0 disables')}${num('mem_threshold', 'Memory alert %')}${num('disk_threshold', 'Disk alert %')}${num('offline_minutes', 'Offline alert after (min)')}</div>
-      <div class="form-grid">${num('checkin_seconds', 'Agent check-in (sec)')}${num('inventory_hours', 'Inventory refresh (hours)')}${num('update_scan_hours', 'OS update scan (hours)', '0 disables automatic scans')}${num('metric_retention_days', 'Keep metrics (days)')}${num('job_retention_days', 'Keep job output (days)')}</div>
+      <div class="form-grid">${num('checkin_seconds', 'Agent check-in (sec)')}${num('inventory_hours', 'Inventory refresh (hours)')}${num('update_scan_hours', 'OS update scan (hours)', '0 disables automatic scans')}${num('metric_retention_days', 'Keep metrics (days)')}${num('job_retention_days', 'Keep job output (days)')}${num('conn_retention_days', 'Keep connection log (days)')}</div>
       <div class="field"><label>Taskbar / tray icon (Windows and Linux desktops)</label><select name="tray_icon" style="width:auto">
         <option value="1" ${s.tray_icon ? 'selected' : ''}>Show the HostPilot status icon to logged-in users</option>
         <option value="0" ${s.tray_icon ? '' : 'selected'}>Hidden (removed from devices on their next check-in)</option></select></div>

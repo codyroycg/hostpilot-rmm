@@ -36,12 +36,25 @@ while ((Get-Date) -lt $deadline -and $fails -lt 5) {
         $cores = ($procs | Where-Object { $_.Name -ne '_Total' } | Sort-Object { $n = 0; [void][int]::TryParse(($_.Name -replace '\D', ''), [ref]$n); $n } |
             ForEach-Object { [string]$_.PercentProcessorTime }) -join ','
         if (-not $cores) { $cores = '-' }
+        # clock speed: base frequency x "% processor performance" (above 100 while boosting), per logical CPU ("group,index")
+        $freq = '-'; $cfreq = '-'
+        if ($script:freqOk -ne $false) {
+            try {
+                $pinfo = @(Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -ErrorAction Stop)
+                $toMhz = { param($p) $pp = [double]$p.PercentProcessorPerformance; if ($pp -le 0) { $pp = 100 }; [math]::Round([double]$p.ProcessorFrequency * $pp / 100) }
+                $tot = $pinfo | Where-Object { $_.Name -eq '_Total' } | Select-Object -First 1
+                if ($tot -and $tot.ProcessorFrequency) { $freq = & $toMhz $tot }
+                $cf = @($pinfo | Where-Object { $_.Name -match '^\d+,\d+$' } |
+                    Sort-Object { [int]($_.Name.Split(',')[0]) }, { [int]($_.Name.Split(',')[1]) } | ForEach-Object { [string](& $toMhz $_) })
+                if ($cf.Count) { $cfreq = $cf -join ',' }
+            } catch { $script:freqOk = $false }  # counter missing on this system: don't retry every sample
+        }
         $os = Get-CimInstance Win32_OperatingSystem
         $mem = [math]::Round((1 - ($os.FreePhysicalMemory / $os.TotalVisibleMemorySize)) * 100, 1)
         $disk = (Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $_.Size -gt 0 } |
             ForEach-Object { (1 - $_.FreeSpace / $_.Size) * 100 } | Measure-Object -Maximum).Maximum
         if ($null -eq $disk) { $disk = 0 }  # an empty field would shift the ones after it
-        $line = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} {1} {2:0.0} {3} {4} {5}', $cpu, $mem, $disk, $rxr, $txr, $cores)
+        $line = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} {1} {2:0.0} {3} {4} {5} {6} {7}', $cpu, $mem, $disk, $rxr, $txr, $cores, $freq, $cfreq)
         $r = $wc.UploadString($url, 'POST', $line)
         $fails = 0
         if ($r.Trim() -eq 'stop') { break }

@@ -20,6 +20,22 @@ net_bytes() {
 # per logical CPU: "cpuN total idle"
 core_stats() { awk '/^cpu[0-9]+ /{ printf "%s %.0f %.0f\n", $1, $2+$3+$4+$5+$6+$7+$8+$9, $5+$6 }' /proc/stat; }
 
+# "<average MHz> <MHz cpu0>,<MHz cpu1>,…" for the online CPUs (same order as the load list); "- -" when unknown
+cpu_freqs() {
+  local id f list="" sum=0 n=0
+  for id in $(awk '/^cpu[0-9]+ /{ print substr($1, 4) }' /proc/stat); do
+    f=0
+    read -r f 2>/dev/null < "/sys/devices/system/cpu/cpu$id/cpufreq/scaling_cur_freq" || f=0
+    case "$f" in ''|*[!0-9]*) f=0 ;; esac
+    f=$((f / 1000)); list="$list${list:+,}$f"
+    if [ "$f" -gt 0 ]; then sum=$((sum + f)); n=$((n + 1)); fi
+  done
+  if [ "$n" -gt 0 ]; then echo "$((sum / n)) $list"; return; fi
+  # no cpufreq (many VMs): /proc/cpuinfo reports MHz per CPU on x86
+  awk -F: '/^cpu MHz/ { v = $2 + 0; l = l (c++ ? "," : "") sprintf("%.0f", v); s += v }
+    END { if (c) printf "%.0f %s\n", s / c, l; else print "- -" }' /proc/cpuinfo
+}
+
 read -r _ u n s i w q sq st _ < /proc/stat
 prev_total=$((u+n+s+i+w+q+sq+st)); prev_idle=$((i+w))
 prev_cores="$(core_stats)"
@@ -48,7 +64,8 @@ while [ "$(date +%s)" -lt "$end" ] && [ "$fails" -lt 5 ]; do
     'BEGIN{ s=(b-a)/1e9; if (s>0 && r2>=r1 && t2>=t1) printf "%.0f %.0f", (r2-r1)/s, (t2-t1)/s }')
   prev_rx=$rx; prev_tx=$tx; prev_ns=$now_ns
   [ -n "$rates" ] || rates="- -"
-  if r=$(curl -fsS -m 10 -X POST -H 'Content-Type: text/plain' --data "$cpu $mem $disk $rates $cores" "$url" 2>/dev/null); then
+  freqs="$(cpu_freqs)"; [ -n "$freqs" ] || freqs="- -"
+  if r=$(curl -fsS -m 10 -X POST -H 'Content-Type: text/plain' --data "$cpu $mem $disk $rates $cores $freqs" "$url" 2>/dev/null); then
     fails=0
     [ "$r" = "stop" ] && break
   else

@@ -327,6 +327,13 @@ a.netcard:hover { text-decoration: none; border-color: var(--accent); }
 .core-bar { width: 100%; height: 30px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 3px; display: flex; align-items: flex-end; overflow: hidden; }
 .core-bar span { display: block; width: 100%; }
 .core-n { font-size: 9.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cores.with-freq { grid-template-columns: repeat(auto-fill, minmax(26px, 1fr)); }
+.core-f { font-size: 9.5px; color: var(--c1); font-variant-numeric: tabular-nums; line-height: 1; }
+@keyframes conn-flash { from { background: color-mix(in srgb, var(--ok) 22%, transparent); } to { background: transparent; } }
+tr.conn-new td { animation: conn-flash 4s ease-out; }
+.net-now { display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 10px; }
+.net-now .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.net-now .l { font-size: 12px; color: var(--muted); }
 
 /* task manager / registry */
 .seg { display: inline-flex; gap: 0; }

@@ -199,6 +199,17 @@ addColumn('agents', 'warranty_end', 'TEXT');       // YYYY-MM-DD
 addColumn('agents', 'purchase_date', 'TEXT');      // YYYY-MM-DD
 addColumn('agents', 'warranty_note', 'TEXT');
 
+// ---- network connection monitor: one row per TCP connection / listening port seen on a device ----
+db.exec(`
+CREATE TABLE IF NOT EXISTS net_conns(
+  id INTEGER PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, key TEXT NOT NULL,
+  proto TEXT, dir TEXT, laddr TEXT, lport INTEGER, raddr TEXT, rport INTEGER, state TEXT, pid INTEGER, process TEXT, path TEXT,
+  rhost TEXT, first_seen INTEGER NOT NULL, ended_at INTEGER);
+CREATE INDEX IF NOT EXISTS net_conns_time_idx ON net_conns(agent_id, id);
+CREATE INDEX IF NOT EXISTS net_conns_key_idx ON net_conns(agent_id, key, ended_at);
+`);
+addColumn('agents', 'netmon', 'INTEGER DEFAULT 0'); // 1 = log network connections around the clock
+
 const stmtCache = new Map();
 function stmt(sql) {
   let s = stmtCache.get(sql);
@@ -225,6 +236,7 @@ export const SETTING_DEFAULTS = {
   checkin_seconds: 60,
   inventory_hours: 12,
   metric_retention_days: 14,
+  conn_retention_days: 30, // network connection log
   job_retention_days: 30,
   webhook_url: '',
   update_scan_hours: 24,

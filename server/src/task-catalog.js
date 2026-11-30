@@ -236,6 +236,7 @@ export const TASKS = {
     }),
   },
   'metrics.live': { internal: true, title: () => 'Live performance monitor', timeout: 3600, args: (a) => ({ url: S(a.url) }) },
+  'netconn.watch': { internal: true, title: () => 'Network connection monitor', timeout: 3600, args: (a) => ({ url: S(a.url) }) },
   'terminal.open': {
     internal: true, title: (a) => ({ powershell: 'PowerShell session', cmd: 'Command Prompt session' }[a.shell] || 'Terminal session'), timeout: 12 * 3600,
     args: (a) => ({ in: S(a.in), out: S(a.out), close: S(a.close), shell: ['cmd', 'powershell'].includes(a.shell) ? a.shell : 'bash' }),

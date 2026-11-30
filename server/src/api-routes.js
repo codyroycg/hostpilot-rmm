@@ -1216,7 +1216,7 @@ route('GET', '/api/me/notifications', (ctx) => {
   const since = clampInt(ctx.query.get('since'), 0, Number.MAX_SAFE_INTEGER, Date.now() - 86400000);
   const items = all(`SELECT j.id, j.name, j.status, j.finished_at, j.agent_id, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id
                      WHERE j.created_by=? AND j.finished_at > ? AND j.status NOT IN ('queued','running')
-                       AND COALESCE(j.task,'') NOT IN ('metrics.live','terminal.open','files.list','users.list','software.search','proc.list','svc.list','reg.list','fw.list')
+                       AND COALESCE(j.task,'') NOT IN ('metrics.live','netconn.watch','terminal.open','files.list','users.list','software.search','proc.list','svc.list','reg.list','fw.list')
                        AND j.shell!='_remote' ORDER BY j.finished_at DESC LIMIT 30`, u.username, since);
   return { now: Date.now(), items };
 });

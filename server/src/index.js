@@ -9,6 +9,7 @@ import './agent-routes.js';
 import { sessionUser, ensureAdmin } from './api-routes.js';
 import './extra-routes.js';
 import './portal-routes.js';
+import { startNetmon } from './netmon.js';
 import { startBackgroundTasks } from './tasks.js';
 import { handleUpgrade } from './remote.js';
 import { handleTerminalUpgrade } from './terminal.js';
@@ -96,6 +97,7 @@ server.requestTimeout = 0;
 
 ensureAdmin();
 startBackgroundTasks();
+startNetmon();
 server.listen(PORT, () => console.log(`HostPilot RMM listening on :${PORT}`));
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
