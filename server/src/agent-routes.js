@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { route, sendText, clientIp, publicUrl } from './router.js';
 import { get, run, tx, getSettings } from './db.js';
-import { HttpError, uuid, randHex, sha256, safeEqualHex, truncate, clampInt, PLATFORMS } from './util.js';
+import { HttpError, uuid, randHex, sha256, safeEqualHex, truncate, clampInt, PLATFORMS, isPublicIp } from './util.js';
 import { addWaiter, claimJobs } from './jobs.js';
 import { evaluateThresholds, resolveAlert, openAlert } from './alerts.js';
 import { policyServicesFor } from './policies.js';
@@ -82,7 +82,8 @@ function authAgent(ctx) {
   const a = get('SELECT * FROM agents WHERE id=?', String(id));
   if (!a || !safeEqualHex(a.secret_hash, sha256(String(secret)))) throw new HttpError(401, 'Unknown agent');
   const t = Date.now();
-  run('UPDATE agents SET last_seen=?, public_ip=? WHERE id=?', t, clientIp(ctx.req), a.id);
+  // a router/firewall that reported a public WAN address keeps it: the server may sit behind it and see a LAN address
+  run("UPDATE agents SET last_seen=?, public_ip=COALESCE(NULLIF(wan_ip, ''), ?) WHERE id=?", t, clientIp(ctx.req), a.id);
   if (!a.last_seen || t - a.last_seen > getSettings().offline_minutes * 60000) {
     resolveAlert(a, 'offline', 'agent is back online');
   }
@@ -185,6 +186,19 @@ route('POST', '/api/agent/checkin', (ctx) => {
   if (b.chassis !== undefined || b.is_virtual !== undefined) {
     fields.device_class = deviceClass({ chassis: Array.isArray(b.chassis) ? b.chassis.map(Number) : [], virtual: b.is_virtual === true || b.is_virtual === 'true',
       pcType: num(b.pc_type), platform: a.platform, os: fields.os_name || a.os_name || '', macModel: str(b.mac_model, 100) || '', form: str(b.form, 20) || '' });
+  }
+  // firewalls and routers know their own WAN address; use it as the public IP when it is one
+  if (b.wan_ip !== undefined) {
+    const wan = String(b.wan_ip || '').trim().slice(0, 64);
+    fields.wan_ip = isPublicIp(wan) ? wan : '';
+    if (fields.wan_ip) fields.public_ip = fields.wan_ip;
+  }
+  if (b.autostart && typeof b.autostart === 'object') {
+    const st = { method: str(b.autostart.method, 30) || '', ok: b.autostart.ok === true || b.autostart.ok === 'true', where: str(b.autostart.where, 200) || '' };
+    fields.autostart = JSON.stringify(st);
+    const named = { ...a, hostname: str(b.hostname, 255) || a.hostname };
+    if (st.ok) resolveAlert(named, 'autostart', 'the agent starts at boot again');
+    else openAlert(named, 'autostart', 'warning', `The HostPilot agent won't start again after this device restarts (${st.method === 'none' ? 'no start-up method found' : `start-up entry missing: ${st.where || st.method}`}). Run the install command again.`);
   }
   // phones and tablets: battery, security posture, carrier, last located position…
   if (a.platform === 'android' && b.mobile && typeof b.mobile === 'object') {

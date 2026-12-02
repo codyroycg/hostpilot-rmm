@@ -1669,6 +1669,15 @@ function watchJob(id, a, what = 'Locate') {
   state.timers.push(t);
 }
 
+// pfSense / BusyBox agent: how it is started after a restart, and whether that entry is still in place
+const AUTOSTART = { pfsense: 'pfSense boot script', procd: 'OpenWrt service', systemd: 'systemd service', openrc: 'OpenRC service', inittab: 'BusyBox init (inittab)',
+  rcd: 'init script (rcS)', rclocal: '/etc/rc.local', altf: 'Alt-F user script', funplug: 'fun_plug on the hard disk', jffs: 'JFFS services-start script', nvram: 'nvram startup commands', none: 'nothing' };
+function autostartCell(s) {
+  const label = `${esc(AUTOSTART[s.method] || s.method)}${s.where && s.method !== 'none' ? ` <span class="small muted mono">${esc(s.where)}</span>` : ''}`;
+  return s.ok ? `${badge('yes', 'ok')} ${label}`
+    : `${badge('no', 'bad')} ${label}<div class="small" style="color:var(--bad)">The agent won't come back after this device restarts. Run the install command again to set it up${s.method === 'altf' ? ', or check Services → User in the Alt-F web page and save the settings' : ''}.</div>`;
+}
+
 async function devOverview(el, a) {
   const kv = (k, v) => `<dt>${k}</dt><dd>${v || '<span class="muted">—</span>'}</dd>`;
   el.innerHTML = `<div class="grid cols-2">
@@ -1683,6 +1692,7 @@ async function devOverview(el, a) {
       ${kv('Booted', a.boot_time ? `${fmtDate(a.boot_time)} <span class="muted">(up ${fmtDur(Date.now() - a.boot_time)})</span>` : '')}
       ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}
       ${kv('Agent version', `<span class="mono">${esc(a.agent_version)}</span>${a.update_pending ? ' ' + badge('update pending', 'info') : ''}`)}
+      ${a.autostart ? kv('Starts at boot', autostartCell(a.autostart)) : ''}
       ${kv('Inventory', a.inventory_at ? fmtAgo(a.inventory_at) : 'pending')}${kv('Device ID', `<span class="mono small">${esc(a.id)}</span>`)}
     </dl></div>
     <div class="card"><div class="row" style="justify-content:space-between;margin-bottom:12px"><h3 style="margin:0">Utilization</h3><span id="ov-live" class="small muted"></span></div>

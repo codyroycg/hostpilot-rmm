@@ -209,6 +209,8 @@ CREATE INDEX IF NOT EXISTS net_conns_time_idx ON net_conns(agent_id, id);
 CREATE INDEX IF NOT EXISTS net_conns_key_idx ON net_conns(agent_id, key, ended_at);
 `);
 addColumn('agents', 'netmon', 'INTEGER DEFAULT 0'); // 1 = log network connections around the clock
+addColumn('agents', 'wan_ip', 'TEXT');     // firewalls/routers: public address of their own WAN interface (wins over the address the server sees)
+addColumn('agents', 'autostart', 'TEXT');  // pfSense/BusyBox agent: JSON {method, ok} — whether it starts again after a restart
 
 const stmtCache = new Map();
 function stmt(sql) {

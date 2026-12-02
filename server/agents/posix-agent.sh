@@ -153,6 +153,36 @@ wan_iface() {
   else awk 'NR > 1 && $2 == "00000000" { print $1; exit }' $ROOT/proc/net/route 2>/dev/null; fi
 }
 
+# IPv4 address of the WAN interface: on a firewall/router that is its public address (the server may sit behind it
+# and only see a LAN address); the server uses it only when it is a public one
+wan_ip() {
+  w="$(wan_iface)"; [ -n "$w" ] || return 0
+  if [ "$OS" != FreeBSD ] && command -v ip >/dev/null 2>&1; then
+    ip -4 addr show dev "$w" 2>/dev/null | awk '$1 == "inet" { split($2, a, "/"); print a[1]; exit }'
+  else
+    ifconfig "$w" 2>/dev/null | awk '$1 == "inet" { a = $2; sub(/^addr:/, "", a); print a; exit }'
+  fi
+}
+
+# Will the agent start again after a restart? Checks that its start-up entry is still in place.
+autostart_json() {
+  ok=false; where="${BOOT_HOOK:-}"
+  case "$INIT" in
+    pfsense) where=/usr/local/etc/rc.d/hostpilot_agent.sh; [ -x "$where" ] && ok=true ;;
+    procd) where=/etc/rc.d/S99hostpilot; ls /etc/rc.d/S*hostpilot >/dev/null 2>&1 && ok=true ;;
+    systemd) where=hostpilot-agent.service; systemctl is-enabled hostpilot-agent >/dev/null 2>&1 && ok=true ;;
+    openrc) where=/etc/runlevels/default/hostpilot-agent; [ -e "$where" ] && ok=true ;;
+    inittab) where=/etc/inittab; grep -q hostpilot /etc/inittab 2>/dev/null && ok=true ;;
+    rcd) where=/etc/init.d/S99hostpilot; [ -x "$where" ] && ok=true ;;
+    nvram) where="nvram rc_startup"; nvram get rc_startup 2>/dev/null | grep -q hostpilot && ok=true ;;
+    funplug|jffs|rclocal) [ -n "$where" ] && grep -q hostpilot "$ROOT$where" 2>/dev/null && ok=true ;;
+    altf) # the user script must be ours (or contain our line) and still be the one Alt-F runs at power-up
+      [ -n "$where" ] && grep -q hostpilot "$ROOT$where" 2>/dev/null && grep -q "^USER_SCRIPT=\"*$where\"*\$" "$ROOT/etc/misc.conf" 2>/dev/null && ok=true ;;
+    *) where="" ;;
+  esac
+  printf '{"method":"%s","ok":%s,"where":"%s"}' "$(jesc "${INIT:-unknown}")" "$ok" "$(jesc "$where")"
+}
+
 # Network interfaces + byte counters. Prints: "net_ifaces":[...],"net_rx":N,"net_tx":N
 net_info() {
   wan="$(wan_iface)"
@@ -304,7 +334,7 @@ checkin_body() {
 "logged_user":"$(jesc "$users")","os_name":"$(jesc "$OS_NAME")","os_version":"$(jesc "$OS_VER")","arch":"$(uname -m)",
 "cpu_model":"$(jesc "$CPU_MODEL")","cpu_cores":${CORES:-1},"ram_total":${mem_total:-0},
 "manufacturer":"$(jesc "$VENDOR")","model":"$(jesc "$MODEL")","serial":"$(jesc "$SERIAL")",
-"boot_time":${BOOT:-0},"agent_version":"$MY_VERSION",$(net_info)}
+"boot_time":${BOOT:-0},"agent_version":"$MY_VERSION","wan_ip":"$(jesc "$(wan_ip)")","autostart":$(autostart_json),$(net_info)}
 EOF
 }
 
@@ -354,7 +384,20 @@ uninstall() {
     openrc) rc-update del hostpilot-agent default >/dev/null 2>&1; rm -f /etc/init.d/hostpilot-agent ;;
     inittab) sed -i '/hostpilot/d' /etc/inittab 2>/dev/null ;;
     systemd) systemctl disable hostpilot-agent >/dev/null 2>&1; rm -f /etc/systemd/system/hostpilot-agent.service; systemctl daemon-reload ;;
-    *) [ -f /etc/rc.local ] && sed -i '/hostpilot/d' /etc/rc.local 2>/dev/null ;;
+    rcd) rm -f /etc/init.d/S99hostpilot ;;
+    nvram) nvram set rc_startup="$(nvram get rc_startup 2>/dev/null | grep -v hostpilot)"; nvram commit >/dev/null 2>&1 ;;
+    altf)
+      if [ "$BOOT_HOOK" = "$BASE/boot.sh" ]; then   # our own user script: unset it in Alt-F and save that to flash
+        grep -v '^USER_SCRIPT=' /etc/misc.conf > /etc/misc.conf.hp 2>/dev/null && cat /etc/misc.conf.hp > /etc/misc.conf; rm -f /etc/misc.conf.hp
+      elif [ -f "$BOOT_HOOK" ]; then
+        grep -v hostpilot "$BOOT_HOOK" > "$BOOT_HOOK.hp" && cat "$BOOT_HOOK.hp" > "$BOOT_HOOK"; rm -f "$BOOT_HOOK.hp"
+      fi
+      loadsave_settings -ss >/dev/null 2>&1 ;;
+    *)
+      # fun_plug, /jffs/scripts/services-start, rc.local: drop our lines (old BusyBox may have no sed -i)
+      if [ -n "$BOOT_HOOK" ] && [ -f "$BOOT_HOOK" ]; then
+        grep -v hostpilot "$BOOT_HOOK" > "$BOOT_HOOK.hp" && cat "$BOOT_HOOK.hp" > "$BOOT_HOOK"; rm -f "$BOOT_HOOK.hp"
+      fi ;;
   esac
   sup=""; [ -r "$BASE/supervisor.pid" ] && sup="$(cat "$BASE/supervisor.pid")"
   rm -rf "$BASE" "$STATE"

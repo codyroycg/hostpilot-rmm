@@ -41,6 +41,19 @@ export const SHELLS = {
 export const PLATFORMS = ['windows', 'linux', 'macos', 'android', 'pfsense', 'busybox'];
 export const APPLIANCE_PLATFORMS = ['pfsense', 'busybox'];
 
+/** true for an address reachable on the internet (not private, CGNAT, loopback, link-local or multicast) */
+export function isPublicIp(ip) {
+  ip = String(ip || '').trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    if ([a, b].some((x) => x > 255)) return false;
+    return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127));
+  }
+  if (/^[0-9a-f:]+$/i.test(ip) && ip.includes(':')) return /^[23]/i.test(ip); // global unicast 2000::/3
+  return false;
+}
+
 /** How long after its last check-in a device still counts as online. Phones doze and check in less often while asleep. */
 export const onlineWindow = (a) => (a && a.platform === 'android' ? 20 : 3) * 60 * 1000;
 

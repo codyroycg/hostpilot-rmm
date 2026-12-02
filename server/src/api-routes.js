@@ -146,6 +146,7 @@ function presentAgent(a) {
     core_load: json(a.core_load, null),
     services: json(a.services, []),
     mobile: json(mobile, null),
+    autostart: json(a.autostart, null),
     device_class: a.device_class || (a.platform === 'android' ? 'phone' : a.platform === 'pfsense' ? 'firewall' : a.platform === 'busybox' ? 'appliance'
       : a.platform === 'linux' || /server/i.test(a.os_name || '') ? 'server' : 'desktop'),
     net_ifaces: a.net_ifaces ? JSON.parse(a.net_ifaces) : null,

@@ -247,14 +247,26 @@ Firewalls and small Linux devices get one agent, `server/agents/posix-agent.sh`.
 | | pfSense / OPNsense | BusyBox (OpenWrt, embedded, Alpine) |
 |---|---|---|
 | Install | `curl -fsSL '<server>/install/pfsense?token=…' \| sh` | `wget -qO- '<server>/install/busybox?token=…' \| sh` |
-| Installed to | `/usr/local/hostpilot` | `/opt/hostpilot` |
-| Kept running by | `daemon -r`, started at boot from `/usr/local/etc/rc.d/hostpilot_agent.sh` (OPNsense: a boot hook) | procd (OpenWrt), OpenRC, systemd, a BusyBox `inittab` respawn line, or a small loop started from `/etc/rc.local`, whichever the device has |
+| Installed to | `/usr/local/hostpilot` | `/opt/hostpilot`, or on the hard disk / flash partition when the system runs from RAM (see below) |
+| Kept running by | `daemon -r`, started at boot from `/usr/local/etc/rc.d/hostpilot_agent.sh` (OPNsense: a boot hook) | procd (OpenWrt), OpenRC, systemd, a BusyBox `inittab` respawn line, an `/etc/init.d/S99hostpilot` script, or a small loop started from `/etc/rc.local`, whichever the device has |
 | Log and state | `/var/run/hostpilot` | `/tmp/hostpilot` (RAM, which spares the flash) |
 | Device class | Firewall | Appliance |
 
 - **Inventory:** OS (pfSense / OPNsense / OpenWrt release, kernel, BusyBox version), model and serial (SMBIOS, or the router model on OpenWrt), CPU, memory, disks (UFS and ZFS pools on pfSense), addresses, and packages (`pkg`, `opkg`, `apk` or `dpkg`).
 - **Interfaces:** on the Overview, with their pfSense descriptions (WAN, LAN…), VLANs, OpenVPN and WireGuard tunnels, link speed and status.
 - **Traffic:** network traffic is the WAN interface, the one with the default route, so forwarded traffic isn't counted twice.
+- **Public IP:** a firewall or router reports its WAN address. When that's a public address, it's shown as the device's public IP, even if the HostPilot server sits behind that firewall and only sees its LAN address. A private or CGNAT WAN address (behind another router) is ignored, and the address the server sees is used.
+- **NAS and router firmware that runs from RAM** (Alt-F, stock D-Link, Asuswrt-Merlin, DD-WRT…): everything outside the disk is reset at each restart. The installer detects this and installs on the hard disk or flash partition instead, using the firmware's own start-up hook:
+
+  | Firmware | Installed to | Started at boot by |
+  |---|---|---|
+  | Alt-F (DNS-323 and others) | `hostpilot` folder on the disk that holds the Alt-F folder | Alt-F's user script (Services → User), saved to flash. An existing user script keeps working, with one line added |
+  | Stock D-Link NAS | `/mnt/HD_a2/hostpilot` | `fun_plug` on volume 1 |
+  | Asuswrt-Merlin | `/jffs/hostpilot` | `/jffs/scripts/services-start` |
+  | DD-WRT / Tomato | the first mounted disk | the `rc_startup` nvram commands |
+
+  The boot line waits up to 10 minutes for the disk to be mounted before it starts the agent.
+- **Starts at boot:** the device Overview shows how the agent starts after a restart, and whether that entry is still in place. If it's missing (or there's no start-up method at all), you get a warning alert. Running the install command again fixes it and keeps the device's identity.
 - **Monitoring:** CPU (per core), memory, disk and traffic every minute, and the live 2-second view on the Overview.
 - **Services:** watched services (for example `unbound`, `dpinger`, `openvpn` on pfSense, or `dnsmasq`, `dropbear` on OpenWrt) are checked by process name or init script.
 - **Commands and scripts:** the **Run command** tab and the script library, with the `sh` shell only.
