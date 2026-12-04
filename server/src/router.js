@@ -6,8 +6,10 @@ const routes = [];
 export function route(method, pattern, handler, opts = {}) {
   const keys = [];
   const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '/?$');
-  routes.push({ method, re, keys, handler, opts });
+  routes.push({ method, pattern, re, keys, handler, opts });
 }
+/** every registered route (for the API reference page) */
+export const listRoutes = () => routes.map((r) => ({ method: r.method, path: r.pattern }));
 
 export function match(method, pathname) {
   let methodMismatch = false;

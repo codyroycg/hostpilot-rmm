@@ -21,6 +21,10 @@ import { techSend, techRead, conversations, unreadSummary } from './chat.js';
 import { getTask, buildTask, baseName, supportsTask } from './task-catalog.js';
 import { normMac, isPrivateV4, wakeOnLan, agentWakeTarget } from './wol.js';
 import { createTransfer, getTransfer, receiveInto, sendFile, removeTransfer } from './transfers.js';
+import { inScope, scopeSql, userScope, requirePerm, permsFor, PERMS, newTotpSecret, verifyTotp, totpUri } from './security.js';
+import { sendMail, parseAddresses, mailQuietly } from './mailer.js';
+import { open as vaultOpen } from './vault.js';
+import { wakeAgent } from './jobs.js';
 
 const SESSION_COOKIE = 'hp_session';
 const SESSION_TTL = 12 * 3600 * 1000;
@@ -38,13 +42,15 @@ function parseCookies(req) {
 }
 
 /** API keys ("Authorization: Bearer hpk_…"): act as their owner, capped at the role chosen for the key. */
+const userFields = (u) => ({ scope: JSON.parse(u.scope || 'null'), perms: JSON.parse(u.perms || '{}') });
+
 function apiKeyUser(tok) {
-  const k = get(`SELECT k.id, k.role AS key_role, k.expires_at, k.last_used, u.id AS uid, u.username, u.role FROM api_keys k
+  const k = get(`SELECT k.id, k.role AS key_role, k.expires_at, k.last_used, u.id AS uid, u.username, u.role, u.scope, u.perms, u.disabled FROM api_keys k
                  JOIN users u ON u.id=k.user_id WHERE k.token_hash=?`, sha256(tok));
-  if (!k || (k.expires_at && k.expires_at < Date.now())) return null;
+  if (!k || k.disabled || (k.expires_at && k.expires_at < Date.now())) return null;
   if (!k.last_used || Date.now() - k.last_used > 60000) run('UPDATE api_keys SET last_used=? WHERE id=?', Date.now(), k.id);
   const role = ROLE_RANK[k.key_role] && ROLE_RANK[k.key_role] < ROLE_RANK[k.role] ? k.key_role : k.role;
-  return { id: k.uid, username: k.username, role, api_key: k.id };
+  return { id: k.uid, username: k.username, role, api_key: k.id, ...userFields(k) };
 }
 
 export function sessionUser(req) {
@@ -52,12 +58,13 @@ export function sessionUser(req) {
   if (/^Bearer hpk_[a-f0-9]{40}$/.test(auth)) return apiKeyUser(auth.slice(7));
   const tok = parseCookies(req)[SESSION_COOKIE];
   if (!tok) return null;
-  const s = get(`SELECT u.id, u.username, u.role, s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id
+  const s = get(`SELECT u.id, u.username, u.role, u.scope, u.perms, u.disabled, u.totp_on, u.sso_subject, s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id
                  WHERE s.token_hash=?`, sha256(tok));
-  if (!s || s.expires_at < Date.now()) return null;
+  if (!s || s.disabled || s.expires_at < Date.now()) return null;
   // sliding expiry
   if (s.expires_at - Date.now() < SESSION_TTL / 2) run('UPDATE sessions SET expires_at=? WHERE token_hash=?', Date.now() + SESSION_TTL, sha256(tok));
-  return { id: s.id, username: s.username, role: s.role };
+  // single-sign-on users get their second factor from the identity provider
+  return { id: s.id, username: s.username, role: s.role, ...userFields(s), needs_2fa_setup: !!getSettings().require_2fa && !s.totp_on && !s.sso_subject };
 }
 
 export function need(ctx, role = 'viewer') {
@@ -66,6 +73,16 @@ export function need(ctx, role = 'viewer') {
   if (ROLE_RANK[u.role] < ROLE_RANK[role]) throw new HttpError(403, `Requires ${role} role`);
   return u;
 }
+
+function startSession(ctx, u, how) {
+  const tok = randHex(32);
+  run('INSERT INTO sessions(token_hash, user_id, expires_at) VALUES(?,?,?)', sha256(tok), u.id, Date.now() + SESSION_TTL);
+  run('UPDATE users SET last_login=? WHERE id=?', Date.now(), u.id);
+  audit(u.username, 'login', `${clientIp(ctx.req)}${how ? ` (${how})` : ''}`);
+  ctx.res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${tok}; Path=/; HttpOnly; SameSite=Strict${isSecure(ctx.req) ? '; Secure' : ''}; Max-Age=${SESSION_TTL / 1000}`);
+  return { id: u.id, username: u.username, role: u.role };
+}
+export { startSession };
 
 const loginFailures = new Map(); // ip -> {count, until}
 
@@ -85,13 +102,60 @@ route('POST', '/api/login', (ctx) => {
     audit(String(username || '?'), 'login.failed', ip);
     throw new HttpError(401, 'Invalid username or password');
   }
+  if (u.disabled) { audit(u.username, 'login.disabled', ip); throw new HttpError(403, 'This account is disabled'); }
   loginFailures.delete(ip);
-  const tok = randHex(32);
-  run('INSERT INTO sessions(token_hash, user_id, expires_at) VALUES(?,?,?)', sha256(tok), u.id, Date.now() + SESSION_TTL);
-  run('UPDATE users SET last_login=? WHERE id=?', Date.now(), u.id);
-  audit(u.username, 'login', ip);
-  ctx.res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${tok}; Path=/; HttpOnly; SameSite=Strict${isSecure(ctx.req) ? '; Secure' : ''}; Max-Age=${SESSION_TTL / 1000}`);
-  return { id: u.id, username: u.username, role: u.role };
+  // two-factor: the password only earns a 5-minute ticket for the code step
+  if (u.totp_on) {
+    const ticket = randHex(32);
+    run('DELETE FROM login_tickets WHERE expires_at < ?', Date.now());
+    run('INSERT INTO login_tickets(token_hash, user_id, expires_at) VALUES(?,?,?)', sha256(ticket), u.id, Date.now() + 5 * 60000);
+    return { totp_required: true, ticket };
+  }
+  return startSession(ctx, u);
+});
+
+route('POST', '/api/login/totp', (ctx) => {
+  const ip = clientIp(ctx.req);
+  const t = get('SELECT * FROM login_tickets WHERE token_hash=?', sha256(String(ctx.body.ticket || '')));
+  if (!t || t.expires_at < Date.now() || t.tries >= 5) throw new HttpError(401, 'The sign-in expired. Enter your password again.');
+  const u = get('SELECT * FROM users WHERE id=?', t.user_id);
+  if (!u || u.disabled) throw new HttpError(403, 'This account is disabled');
+  if (!verifyTotp(u.id, u.totp_secret, ctx.body.code)) {
+    run('UPDATE login_tickets SET tries=tries+1 WHERE token_hash=?', t.token_hash);
+    audit(u.username, 'login.2fa-failed', ip);
+    throw new HttpError(401, 'Wrong code. Use the current 6-digit code from your authenticator app.');
+  }
+  run('DELETE FROM login_tickets WHERE token_hash=?', t.token_hash);
+  return startSession(ctx, u, '2FA');
+});
+
+// ---------- two-factor setup (own account) ----------
+route('POST', '/api/me/2fa/setup', (ctx) => {
+  const u = need(ctx);
+  if (u.api_key) throw new HttpError(400, 'Not with an API key');
+  const secret = newTotpSecret();
+  run('UPDATE users SET totp_secret=?, totp_on=0 WHERE id=? AND totp_on=0', secret, u.id);
+  const row = get('SELECT totp_on FROM users WHERE id=?', u.id);
+  if (row.totp_on) throw new HttpError(409, 'Two-factor sign-in is already on. Turn it off first to set up a new device.');
+  return { secret, uri: totpUri(secret, u.username) };
+});
+route('POST', '/api/me/2fa/enable', (ctx) => {
+  const u = need(ctx);
+  const row = get('SELECT totp_secret, totp_on FROM users WHERE id=?', u.id);
+  if (!row.totp_secret) throw new HttpError(400, 'Start the setup first');
+  if (!verifyTotp(u.id, row.totp_secret, ctx.body.code)) throw new HttpError(400, 'Wrong code: check the time on your phone and enter the current code');
+  run('UPDATE users SET totp_on=1 WHERE id=?', u.id);
+  audit(u.username, '2fa.enable');
+  return { ok: true };
+});
+route('POST', '/api/me/2fa/disable', (ctx) => {
+  const u = need(ctx);
+  if (getSettings().require_2fa) throw new HttpError(400, 'Two-factor sign-in is required for everyone on this server');
+  const row = get('SELECT * FROM users WHERE id=?', u.id);
+  if (!verifyPassword(String(ctx.body.password || ''), row.password_hash)) throw new HttpError(400, 'Wrong password');
+  run('UPDATE users SET totp_on=0, totp_secret=NULL WHERE id=?', u.id);
+  audit(u.username, '2fa.disable');
+  return { ok: true };
 });
 
 route('POST', '/api/logout', (ctx) => {
@@ -101,7 +165,19 @@ route('POST', '/api/logout', (ctx) => {
   return { ok: true };
 });
 
-route('GET', '/api/me', (ctx) => need(ctx));
+route('GET', '/api/me', (ctx) => {
+  const u = need(ctx);
+  const row = get('SELECT email, totp_on FROM users WHERE id=?', u.id) || {};
+  const s = getSettings();
+  return { ...u, email: row.email || '', totp_on: !!row.totp_on, can: permsFor(u), require_2fa: !!s.require_2fa, approval_devices: s.approval_devices || 0 };
+});
+route('PUT', '/api/me', (ctx) => {
+  const u = need(ctx);
+  const email = String(ctx.body.email || '').trim();
+  if (email && !parseAddresses(email).length) throw new HttpError(400, 'That email address looks wrong');
+  run('UPDATE users SET email=? WHERE id=?', email || null, u.id);
+  return { ok: true };
+});
 
 // per-user dashboard layout: [{ id, span }] in display order; null means "use the default layout"
 route('GET', '/api/me/dashboard', (ctx) => {
@@ -147,6 +223,8 @@ function presentAgent(a) {
     services: json(a.services, []),
     mobile: json(mobile, null),
     autostart: json(a.autostart, null),
+    tags: json(a.tags, []),
+    custom: json(a.custom, {}),
     device_class: a.device_class || (a.platform === 'android' ? 'phone' : a.platform === 'pfsense' ? 'firewall' : a.platform === 'busybox' ? 'appliance'
       : a.platform === 'linux' || /server/i.test(a.os_name || '') ? 'server' : 'desktop'),
     net_ifaces: a.net_ifaces ? JSON.parse(a.net_ifaces) : null,
@@ -162,12 +240,14 @@ function presentAgent(a) {
 }
 
 const AGENT_SELECT = `SELECT a.*, c.name AS client_name, ct.name AS contact_name, ct.email AS contact_email, ct.phone AS contact_phone,
+  (SELECT p.hostname FROM agents p WHERE p.id=a.parent_id) AS parent_name,
   (SELECT COUNT(*) FROM alerts al WHERE al.agent_id=a.id AND al.status IN ('open','ack')) AS open_alerts
   FROM agents a LEFT JOIN clients c ON c.id=a.client_id LEFT JOIN contacts ct ON ct.id=a.contact_id`;
 
 export function loadAgent(id) {
   const a = get(`${AGENT_SELECT} WHERE a.id=?`, id);
-  if (!a) throw new HttpError(404, 'Device not found');
+  // a device of a customer the user isn't allowed to see doesn't exist for them
+  if (!a || !inScope(a.client_id)) throw new HttpError(404, 'Device not found');
   return a;
 }
 
@@ -178,7 +258,7 @@ route('GET', '/api/dashboard', (ctx) => {
   const now = Date.now();
   const since = now - 86400000;
   const s = getSettings();
-  const agents = all(AGENT_SELECT).map(presentAgent);
+  const agents = all(`${AGENT_SELECT} WHERE ${scopeSql('a.client_id')}`).map(presentAgent);
   const online = agents.filter((a) => a.online);
   // the small device summary the dashboard lists use
   const brief = (a, extra = {}) => ({ id: a.id, hostname: a.hostname, platform: a.platform, online: a.online, maintenance: a.maintenance,
@@ -187,9 +267,9 @@ route('GET', '/api/dashboard', (ctx) => {
   const count = (list, fn) => list.filter(fn).length;
   const avg = (list, key) => { const v = list.map((a) => a[key]).filter((x) => x != null); return v.length ? v.reduce((p, c) => p + c, 0) / v.length : null; };
 
-  const jobStats = all('SELECT status, COUNT(*) AS n FROM jobs WHERE created_at>? GROUP BY status', since);
+  const jobStats = all(`SELECT j.status, COUNT(*) AS n FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.created_at>? AND ${scopeSql('a.client_id')} GROUP BY j.status`, since);
   const alertRows = all(`SELECT al.*, a.hostname FROM alerts al JOIN agents a ON a.id=al.agent_id
-                         WHERE al.status IN ('open','ack') ORDER BY (al.severity='critical') DESC, al.updated_at DESC`);
+                         WHERE al.status IN ('open','ack') AND ${scopeSql('a.client_id')} ORDER BY (al.severity='critical') DESC, al.updated_at DESC`);
 
   // latest network rate per device (from the last check-in within 10 minutes)
   const net = all(`SELECT m.agent_id, m.net_rx, m.net_tx FROM metrics m
@@ -209,7 +289,7 @@ route('GET', '/api/dashboard', (ctx) => {
   const staleScan = now - Math.max(1, s.update_scan_hours || 24) * 3 * 3600000;
 
   // clients
-  const clients = all('SELECT id, name FROM clients ORDER BY name COLLATE NOCASE').map((c) => {
+  const clients = all(`SELECT id, name FROM clients WHERE ${scopeSql('id')} ORDER BY name COLLATE NOCASE`).map((c) => {
     const list = agents.filter((a) => a.client_id === c.id);
     return { id: c.id, name: c.name, devices: list.length, online: count(list, (a) => a.online), alerts: list.reduce((p, a) => p + (a.open_alerts || 0), 0),
       patches: list.reduce((p, a) => p + (a.pending_updates || 0), 0) };
@@ -306,9 +386,9 @@ route('GET', '/api/dashboard', (ctx) => {
     jobs_24h: Object.fromEntries(jobStats.map((r) => [r.status, r.n])),
     recent_alerts: alertRows.slice(0, 8),
     recent_jobs: all(`SELECT j.id, j.batch_id, j.name, j.status, j.created_at, j.created_by, a.hostname, j.agent_id
-                      FROM jobs j JOIN agents a ON a.id=j.agent_id ORDER BY j.created_at DESC LIMIT 8`),
+                      FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE ${scopeSql('a.client_id')} ORDER BY j.created_at DESC LIMIT 8`),
     failed_jobs: all(`SELECT j.id, j.name, j.status, j.created_at, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id
-                      WHERE j.created_at>? AND j.status IN ('failed','timeout','lost') ORDER BY j.created_at DESC LIMIT 5`, since),
+                      WHERE j.created_at>? AND j.status IN ('failed','timeout','lost') AND ${scopeSql('a.client_id')} ORDER BY j.created_at DESC LIMIT 5`, since),
     schedules: all(`SELECT s.id, s.name, s.interval_minutes, s.last_run, s.enabled, sc.name AS script FROM schedules s
                     JOIN scripts sc ON sc.id=s.script_id WHERE s.enabled=1`)
       .map((x) => ({ ...x, next_run: (x.last_run || 0) + x.interval_minutes * 60000 }))
@@ -322,7 +402,7 @@ route('GET', '/api/dashboard', (ctx) => {
 route('GET', '/api/clients', (ctx) => {
   need(ctx);
   const rows = all(`SELECT c.*, (SELECT COUNT(*) FROM agents a WHERE a.client_id=c.id) AS device_count
-                    FROM clients c ORDER BY c.name COLLATE NOCASE`);
+                    FROM clients c WHERE ${scopeSql('c.id')} ORDER BY c.name COLLATE NOCASE`);
   const online = all('SELECT client_id, last_seen, id, platform FROM agents');
   for (const c of rows) {
     c.online_count = online.filter((a) => a.client_id === c.id && (isPolling(a.id) || Date.now() - a.last_seen < onlineWindow(a))).length;
@@ -343,7 +423,7 @@ route('POST', '/api/clients', (ctx) => {
 route('GET', '/api/clients/:id', (ctx) => {
   need(ctx);
   const c = get('SELECT * FROM clients WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Client not found');
+  if (!c || !inScope(c.id)) throw new HttpError(404, 'Client not found');
   c.devices = all(`${AGENT_SELECT} WHERE a.client_id=? ORDER BY a.hostname COLLATE NOCASE`, c.id).map(presentAgent);
   c.tokens = ROLE_RANK[ctx.user.role] >= ROLE_RANK.tech
     ? all('SELECT * FROM enroll_tokens WHERE client_id=? ORDER BY created_at DESC', c.id) : [];
@@ -356,7 +436,7 @@ route('GET', '/api/clients/:id', (ctx) => {
 route('PUT', '/api/clients/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT * FROM clients WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Client not found');
+  if (!c || !inScope(c.id)) throw new HttpError(404, 'Client not found');
   const name = String(ctx.body.name ?? c.name).trim();
   if (!name) throw new HttpError(400, 'Name is required');
   run('UPDATE clients SET name=?, notes=? WHERE id=?', name, String(ctx.body.notes ?? c.notes), c.id);
@@ -367,7 +447,7 @@ route('PUT', '/api/clients/:id', (ctx) => {
 route('DELETE', '/api/clients/:id', (ctx) => {
   const u = need(ctx, 'admin');
   const c = get('SELECT * FROM clients WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Client not found');
+  if (!c || !inScope(c.id)) throw new HttpError(404, 'Client not found');
   run('DELETE FROM clients WHERE id=?', c.id);
   audit(u.username, 'client.delete', c.name);
   return { ok: true };
@@ -376,11 +456,11 @@ route('DELETE', '/api/clients/:id', (ctx) => {
 route('POST', '/api/clients/:id/tokens', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT * FROM clients WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Client not found');
+  if (!c || !inScope(c.id)) throw new HttpError(404, 'Client not found');
   const days = clampInt(ctx.body.expires_days, 0, 3650, 30);
   const token = randHex(20);
-  run('INSERT INTO enroll_tokens(token, client_id, label, created_at, expires_at) VALUES(?,?,?,?,?)',
-    token, c.id, String(ctx.body.label || '').slice(0, 100), Date.now(), days ? Date.now() + days * 86400000 : null);
+  run('INSERT INTO enroll_tokens(token, client_id, label, created_at, expires_at, site) VALUES(?,?,?,?,?,?)',
+    token, c.id, String(ctx.body.label || '').slice(0, 100), Date.now(), days ? Date.now() + days * 86400000 : null, String(ctx.body.site || '').trim().slice(0, 100) || null);
   audit(u.username, 'token.create', `${c.name} (${days ? days + 'd' : 'no expiry'})`);
   return get('SELECT * FROM enroll_tokens WHERE token=?', token);
 });
@@ -396,13 +476,24 @@ route('DELETE', '/api/tokens/:token', (ctx) => {
 
 route('GET', '/api/agents', (ctx) => {
   need(ctx);
-  return all(`${AGENT_SELECT} ORDER BY a.hostname COLLATE NOCASE`).map(presentAgent);
+  return all(`${AGENT_SELECT} WHERE ${scopeSql('a.client_id')} ORDER BY a.hostname COLLATE NOCASE`).map(presentAgent);
 });
 
 route('GET', '/api/agents/:id', (ctx) => {
   need(ctx);
   return { ...presentAgent(loadAgent(ctx.params.id)), latest_version: null };
 });
+
+export const cleanTags = (v) => [...new Set((Array.isArray(v) ? v : String(v || '').split(','))
+  .map((t) => String(t).trim().slice(0, 40)).filter((t) => t && /^[\w .:+#&/-]+$/.test(t)))].slice(0, 30);
+export function customFieldDefs() {
+  try { const d = JSON.parse(getSettings().custom_fields || '[]'); return Array.isArray(d) ? d.filter((f) => f && /^[a-z][a-z0-9_]{0,30}$/.test(f.key)) : []; } catch { return []; }
+}
+function cleanCustom(v) {
+  const out = {};
+  for (const f of customFieldDefs()) { const x = v?.[f.key]; if (x != null && String(x).trim()) out[f.key] = String(x).trim().slice(0, 300); }
+  return out;
+}
 
 route('PUT', '/api/agents/:id', (ctx) => {
   const u = need(ctx, 'tech');
@@ -425,6 +516,19 @@ route('PUT', '/api/agents/:id', (ctx) => {
     run(`UPDATE agents SET ${k}=? WHERE id=?`, v, a.id);
   }
   if (b.warranty_note !== undefined) run('UPDATE agents SET warranty_note=? WHERE id=?', String(b.warranty_note || '').slice(0, 300), a.id);
+  // maintenance that ends by itself: maintenance_minutes (0/empty = until turned off)
+  if (b.maintenance !== undefined) {
+    const mins = Number(b.maintenance_minutes) || 0;
+    run('UPDATE agents SET maintenance_until=? WHERE id=?', b.maintenance && mins > 0 ? Date.now() + Math.min(mins, 60 * 24 * 90) * 60000 : null, a.id);
+  }
+  if (b.parent_id !== undefined) {
+    const p = b.parent_id ? String(b.parent_id) : null;
+    if (p && (p === a.id || !get('SELECT id FROM agents WHERE id=?', p))) throw new HttpError(400, 'Pick another device it depends on');
+    run('UPDATE agents SET parent_id=? WHERE id=?', p, a.id);
+  }
+  if (b.tags !== undefined) run('UPDATE agents SET tags=? WHERE id=?', JSON.stringify(cleanTags(b.tags)), a.id);
+  if (b.site !== undefined) run('UPDATE agents SET site=? WHERE id=?', String(b.site || '').trim().slice(0, 100) || null, a.id);
+  if (b.custom !== undefined) run('UPDATE agents SET custom=? WHERE id=?', JSON.stringify(cleanCustom(b.custom)), a.id);
   if (b.warranty_end !== undefined) checkWarranty(a.id);
   if (b.patch_override !== undefined) {
     const o = b.patch_override === 'none' ? 'none' : b.patch_override ? String(Number(b.patch_override)) : null;
@@ -462,6 +566,7 @@ route('DELETE', '/api/agents/:id', (ctx) => {
 
 route('POST', '/api/agents/:id/remote', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'remote');
   const a = loadAgent(ctx.params.id);
   if (!['windows', 'android'].includes(a.platform)) throw new HttpError(400, 'Remote control is available for Windows and Android devices');
   return createRemoteSession({ id: a.id, hostname: a.hostname, platform: a.platform }, u);
@@ -493,18 +598,18 @@ route('GET', '/api/agents/:id/metrics', (ctx) => {
 
 route('GET', '/api/agents/:id/software', (ctx) => {
   need(ctx);
-  return all('SELECT name, version, publisher FROM software WHERE agent_id=? ORDER BY name COLLATE NOCASE', ctx.params.id);
+  return all('SELECT name, version, publisher FROM software WHERE agent_id=? ORDER BY name COLLATE NOCASE', loadAgent(ctx.params.id).id);
 });
 
 route('GET', '/api/agents/:id/jobs', (ctx) => {
   need(ctx);
   return all(`SELECT id, batch_id, name, shell, status, exit_code, created_by, created_at, sent_at, finished_at
-              FROM jobs WHERE agent_id=? ORDER BY created_at DESC LIMIT 100`, ctx.params.id);
+              FROM jobs WHERE agent_id=? ORDER BY created_at DESC LIMIT 100`, loadAgent(ctx.params.id).id);
 });
 
 route('GET', '/api/agents/:id/alerts', (ctx) => {
   need(ctx);
-  return all('SELECT * FROM alerts WHERE agent_id=? ORDER BY created_at DESC LIMIT 100', ctx.params.id);
+  return all('SELECT * FROM alerts WHERE agent_id=? ORDER BY created_at DESC LIMIT 100', loadAgent(ctx.params.id).id);
 });
 
 route('GET', '/api/software', (ctx) => {
@@ -512,23 +617,26 @@ route('GET', '/api/software', (ctx) => {
   const q = `%${String(ctx.query.get('q') || '').trim()}%`;
   return all(`SELECT s.name, s.version, s.publisher, a.id AS agent_id, a.hostname, c.name AS client_name
               FROM software s JOIN agents a ON a.id=s.agent_id LEFT JOIN clients c ON c.id=a.client_id
-              WHERE s.name LIKE ? ORDER BY s.name COLLATE NOCASE, a.hostname LIMIT 1000`, q);
+              WHERE s.name LIKE ? AND ${scopeSql('a.client_id')} ORDER BY s.name COLLATE NOCASE, a.hostname LIMIT 1000`, q);
 });
 
 // ---------- jobs ----------
 
 route('POST', '/api/jobs', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'scripts');
   const b = ctx.body;
   const ids = Array.isArray(b.agent_ids) ? b.agent_ids.map(String) : [];
   if (!ids.length) throw new HttpError(400, 'Select at least one device');
-  const agents = ids.map((id) => get('SELECT id, hostname, platform FROM agents WHERE id=?', id)).filter(Boolean);
-  let name, shell, body, timeout, scriptId = null;
+  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && inScope(a.client_id));
+  if (!agents.length) throw new HttpError(404, 'Device not found');
+  let name, shell, body, timeout, scriptId = null, script = null;
   if (b.script_id) {
-    const s = get('SELECT * FROM scripts WHERE id=?', Number(b.script_id));
-    if (!s) throw new HttpError(404, 'Script not found');
-    ({ name, shell, body, timeout } = s);
-    scriptId = s.id;
+    script = get('SELECT * FROM scripts WHERE id=?', Number(b.script_id));
+    if (!script) throw new HttpError(404, 'Script not found');
+    if (script.min_role === 'admin' && u.role !== 'admin') throw new HttpError(403, 'Only admins may run this script');
+    ({ name, shell, body, timeout } = script);
+    scriptId = script.id;
     if (b.timeout) timeout = clampInt(b.timeout, 5, 86400, timeout);
   } else {
     shell = String(b.shell || '');
@@ -538,16 +646,90 @@ route('POST', '/api/jobs', (ctx) => {
     name = String(b.name || body.split('\n')[0]).slice(0, 120);
     timeout = clampInt(b.timeout, 5, 86400, 300);
   }
-  const r = queueJobs({ agents, name, shell, body, timeout, scriptId, createdBy: u.username });
-  audit(u.username, 'job.run', `${name} on ${r.created} device(s)`);
+  const job = prepareJob({ shell, body, params: script ? JSON.parse(script.params || '[]') : [], values: b.params || {} });
+  // high-impact jobs wait for an admin: scripts marked "needs approval", or more devices than the approval limit
+  const limit = getSettings().approval_devices;
+  const needsApproval = u.role !== 'admin' && (!!script?.needs_approval || (limit > 0 && agents.length > limit));
+  const r = queueJobs({
+    agents, name, timeout, scriptId, createdBy: u.username, retries: clampInt(b.retries, 0, 5, 0), status: needsApproval ? 'pending_approval' : 'queued',
+    build: (a) => { const x = job.forAgent(a); return { shell, body: x.body, displayBody: x.display, secrets: x.secrets }; },
+  });
+  audit(u.username, needsApproval ? 'job.request' : 'job.run', `${name} on ${r.created} device(s)${needsApproval ? ' (waiting for approval)' : ''}`);
+  if (needsApproval) notifyApprovers(u.username, name, r.created);
   return r;
 });
+
+// ---------- job approval (high-impact jobs) ----------
+route('GET', '/api/approvals', (ctx) => {
+  need(ctx, 'tech');
+  return all(`SELECT j.batch_id, j.name, j.created_by, MIN(j.created_at) AS created_at, COUNT(*) AS devices, GROUP_CONCAT(a.hostname, ', ') AS hosts,
+              MAX(j.display_body) AS display_body, MAX(j.body) AS body, MAX(j.shell) AS shell
+              FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.status='pending_approval' AND ${scopeSql('a.client_id')} GROUP BY j.batch_id ORDER BY created_at`)
+    .map((x) => ({ ...x, body: x.display_body ?? x.body, display_body: undefined, hosts: String(x.hosts || '').split(', ').slice(0, 20) }));
+});
+route('POST', '/api/approvals/:batch/:action', (ctx) => {
+  const u = need(ctx, 'admin');
+  const { batch, action } = ctx.params;
+  const jobs = all("SELECT id, agent_id, name, created_by FROM jobs WHERE batch_id=? AND status='pending_approval'", batch);
+  if (!jobs.length) throw new HttpError(404, 'Nothing waiting for approval in this batch');
+  if (action === 'approve') {
+    run("UPDATE jobs SET status='queued', approved_by=?, created_at=? WHERE batch_id=? AND status='pending_approval'", u.username, Date.now(), batch);
+    for (const j of jobs) wakeAgent(j.agent_id);
+  } else if (action === 'reject') {
+    run("UPDATE jobs SET status='cancelled', finished_at=?, stderr=?, approved_by=? WHERE batch_id=? AND status='pending_approval'", Date.now(), `Rejected by ${u.username}`, u.username, batch);
+  } else throw new HttpError(400, 'Unknown action');
+  audit(u.username, `job.${action}`, `${jobs[0].name} on ${jobs.length} device(s), requested by ${jobs[0].created_by}`);
+  return { ok: true, jobs: jobs.length };
+});
+function notifyApprovers(by, name, n) {
+  const to = all("SELECT email FROM users WHERE role='admin' AND email IS NOT NULL AND (disabled=0 OR disabled IS NULL)").map((x) => x.email);
+  if (to.length) mailQuietly({ to, subject: `Approval needed: "${name}" on ${n} device(s)`, text: `${by} wants to run "${name}" on ${n} device(s). Approve or reject it in HostPilot under Job history → Waiting for approval.\n\n— HostPilot` });
+}
+
+/**
+ * Script parameters and vault secrets.
+ *  params:  [{name, label, default, secret}] — values become variables at the top of the script ($Name in PowerShell, $Name in sh/bash)
+ *  {{vault:Entry name}} / {{vault:Entry name.username}} in the script body: the password (or username) of a password-vault entry of
+ *  the device's client (or a general one), filled in on the server; the stored script and job history keep the placeholder.
+ * Secret values are masked out of the job's output.
+ */
+function prepareJob({ shell, body, params = [], values = {} }) {
+  const list = (Array.isArray(params) ? params : []).filter((p) => /^[A-Za-z_]\w{0,40}$/.test(p.name));
+  const vals = list.map((p) => ({ ...p, value: String(values[p.name] ?? p.default ?? '').slice(0, 4000) }));
+  for (const p of vals) if (p.required && !p.value) throw new HttpError(400, `Parameter "${p.label || p.name}" is required`);
+  const quote = (v) => {
+    if (shell === 'powershell') return `'${v.replace(/'/g, "''")}'`;
+    if (shell === 'python') return JSON.stringify(v);
+    if (shell === 'cmd') return v.replace(/[\r\n]/g, ' ').replace(/([%^&|<>"])/g, '^$1');
+    return `'${v.replace(/'/g, "'\\''")}'`;
+  };
+  const line = (p, v) => (shell === 'powershell' ? `$${p.name} = ${quote(v)}` : shell === 'cmd' ? `set "${p.name}=${quote(v)}"` : `${p.name}=${quote(v)}`);
+  const head = (masked) => (vals.length ? `${vals.map((p) => line(p, masked && p.secret && p.value ? '********' : p.value)).join('\n')}\n` : '');
+  const vaultRe = /\{\{vault:([^}.]{1,100})(?:\.(username|password|url))?\}\}/g;
+  const usesVault = vaultRe.test(body);
+  return {
+    forAgent(a) {
+      const secrets = vals.filter((p) => p.secret && p.value).map((p) => p.value);
+      let real = body;
+      if (usesVault) {
+        real = body.replace(vaultRe, (_, nm, field = 'password') => {
+          const c = get(`SELECT * FROM credentials WHERE name=? AND (client_id=? OR client_id IS NULL) ORDER BY client_id IS NULL LIMIT 1`, nm.trim(), a.client_id ?? -1);
+          if (!c) throw new HttpError(400, `Password vault: no entry called "${nm.trim()}" for ${a.hostname}`);
+          const v = field === 'password' ? vaultOpen(c.secret) : field === 'username' ? c.username || '' : c.url || '';
+          if (field === 'password' && v) secrets.push(v);
+          return v;
+        });
+      }
+      return { body: head(false) + real, display: vals.length || usesVault ? head(true) + body : null, secrets };
+    },
+  };
+}
 
 route('GET', '/api/jobs', (ctx) => {
   need(ctx);
   const batch = ctx.query.get('batch');
   const limit = clampInt(ctx.query.get('limit'), 1, 1000, 200);
-  const where = batch ? 'WHERE j.batch_id=?' : '';
+  const where = `WHERE ${scopeSql('a.client_id')}${batch ? ' AND j.batch_id=?' : ''}`;
   const params = batch ? [batch, limit] : [limit];
   return all(`SELECT j.id, j.batch_id, j.agent_id, j.name, j.shell, j.status, j.exit_code, j.created_by, j.created_at,
               j.sent_at, j.finished_at, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id ${where}
@@ -556,8 +738,9 @@ route('GET', '/api/jobs', (ctx) => {
 
 route('GET', '/api/jobs/:id', (ctx) => {
   need(ctx);
-  const j = get('SELECT j.*, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.id=?', ctx.params.id);
-  if (!j) throw new HttpError(404, 'Job not found');
+  const j = get('SELECT j.*, a.hostname, a.client_id AS a_client FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.id=?', ctx.params.id);
+  if (!j || !inScope(j.a_client)) throw new HttpError(404, 'Job not found');
+  delete j.secrets;
   if (j.display_body != null) j.body = j.display_body; // never show injected secrets
   delete j.display_body;
   return j;
@@ -578,47 +761,71 @@ function validateScript(b) {
   if (!name) throw new HttpError(400, 'Name is required');
   if (!SHELLS[b.shell]) throw new HttpError(400, 'Unknown shell');
   if (!String(b.body || '').trim()) throw new HttpError(400, 'Script body is empty');
+  const params = (Array.isArray(b.params) ? b.params : []).slice(0, 20).map((p) => ({
+    name: String(p.name || '').trim(), label: String(p.label || p.name || '').trim().slice(0, 80), default: String(p.default ?? '').slice(0, 1000),
+    secret: !!p.secret, required: !!p.required,
+  })).filter((p) => p.name);
+  for (const p of params) if (!/^[A-Za-z_]\w{0,40}$/.test(p.name)) throw new HttpError(400, `Parameter "${p.name}": letters, digits and _ only, starting with a letter`);
   return {
     name, shell: b.shell, body: String(b.body), description: String(b.description || ''),
     category: String(b.category || 'General').trim() || 'General', timeout: clampInt(b.timeout, 5, 86400, 300),
+    params: JSON.stringify(params), min_role: b.min_role === 'admin' ? 'admin' : 'tech', needs_approval: b.needs_approval ? 1 : 0,
   };
 }
+const presentScript = (s) => s && ({ ...s, params: JSON.parse(s.params || '[]'), needs_approval: !!s.needs_approval, min_role: s.min_role || 'tech' });
 
 route('GET', '/api/scripts', (ctx) => {
   need(ctx);
-  return all('SELECT * FROM scripts ORDER BY category COLLATE NOCASE, name COLLATE NOCASE');
+  return all('SELECT * FROM scripts ORDER BY category COLLATE NOCASE, name COLLATE NOCASE').map(presentScript);
 });
 
 route('GET', '/api/scripts/:id', (ctx) => {
   need(ctx);
   const s = get('SELECT * FROM scripts WHERE id=?', Number(ctx.params.id));
   if (!s) throw new HttpError(404, 'Script not found');
-  return s;
+  return presentScript(s);
 });
 
 route('POST', '/api/scripts', (ctx) => {
   const u = need(ctx, 'tech');
   const s = validateScript(ctx.body);
-  const r = run('INSERT INTO scripts(name, description, category, shell, body, timeout, created_by, updated_at) VALUES(?,?,?,?,?,?,?,?)',
-    s.name, s.description, s.category, s.shell, s.body, s.timeout, u.username, Date.now());
+  if (u.role !== 'admin') { s.min_role = 'tech'; s.needs_approval = 0; }   // only admins set run restrictions
+  const r = run('INSERT INTO scripts(name, description, category, shell, body, timeout, created_by, updated_at, params, min_role, needs_approval) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+    s.name, s.description, s.category, s.shell, s.body, s.timeout, u.username, Date.now(), s.params, s.min_role, s.needs_approval);
   audit(u.username, 'script.create', s.name);
-  return get('SELECT * FROM scripts WHERE id=?', r.lastInsertRowid);
+  return presentScript(get('SELECT * FROM scripts WHERE id=?', r.lastInsertRowid));
 });
 
 route('PUT', '/api/scripts/:id', (ctx) => {
   const u = need(ctx, 'tech');
+  const old = get('SELECT * FROM scripts WHERE id=?', Number(ctx.params.id));
+  if (!old) throw new HttpError(404, 'Script not found');
+  // admin-only scripts (and their run rules) can only be changed by admins
+  if (u.role !== 'admin' && (old.min_role === 'admin' || old.needs_approval)) throw new HttpError(403, 'Only admins can change this script');
   const s = validateScript(ctx.body);
-  const r = run('UPDATE scripts SET name=?, description=?, category=?, shell=?, body=?, timeout=?, updated_at=? WHERE id=?',
-    s.name, s.description, s.category, s.shell, s.body, s.timeout, Date.now(), Number(ctx.params.id));
-  if (!r.changes) throw new HttpError(404, 'Script not found');
+  if (u.role !== 'admin') { s.min_role = old.min_role || 'tech'; s.needs_approval = old.needs_approval || 0; }
+  // keep the previous version
+  if (old.body !== s.body || old.shell !== s.shell || old.name !== s.name || (old.params || '[]') !== s.params) {
+    run('INSERT INTO script_versions(script_id, name, shell, body, params, saved_by, saved_at) VALUES(?,?,?,?,?,?,?)',
+      old.id, old.name, old.shell, old.body, old.params || '[]', old.created_by || '', old.updated_at || Date.now());
+    run('DELETE FROM script_versions WHERE script_id=? AND id NOT IN (SELECT id FROM script_versions WHERE script_id=? ORDER BY id DESC LIMIT 50)', old.id, old.id);
+  }
+  run('UPDATE scripts SET name=?, description=?, category=?, shell=?, body=?, timeout=?, updated_at=?, params=?, min_role=?, needs_approval=?, created_by=? WHERE id=?',
+    s.name, s.description, s.category, s.shell, s.body, s.timeout, Date.now(), s.params, s.min_role, s.needs_approval, u.username, old.id);
   audit(u.username, 'script.update', s.name);
-  return get('SELECT * FROM scripts WHERE id=?', Number(ctx.params.id));
+  return presentScript(get('SELECT * FROM scripts WHERE id=?', old.id));
+});
+
+route('GET', '/api/scripts/:id/versions', (ctx) => {
+  need(ctx);
+  return all('SELECT * FROM script_versions WHERE script_id=? ORDER BY id DESC', Number(ctx.params.id)).map((v) => ({ ...v, params: JSON.parse(v.params || '[]') }));
 });
 
 route('DELETE', '/api/scripts/:id', (ctx) => {
   const u = need(ctx, 'tech');
-  const s = get('SELECT name FROM scripts WHERE id=?', Number(ctx.params.id));
+  const s = get('SELECT name, min_role, needs_approval FROM scripts WHERE id=?', Number(ctx.params.id));
   if (!s) throw new HttpError(404, 'Script not found');
+  if (u.role !== 'admin' && (s.min_role === 'admin' || s.needs_approval)) throw new HttpError(403, 'Only admins can delete this script');
   run('DELETE FROM scripts WHERE id=?', Number(ctx.params.id));
   audit(u.username, 'script.delete', s.name);
   return { ok: true };
@@ -629,7 +836,7 @@ route('DELETE', '/api/scripts/:id', (ctx) => {
 function validateSchedule(b) {
   const script = get('SELECT id FROM scripts WHERE id=?', Number(b.script_id));
   if (!script) throw new HttpError(400, 'Pick a script');
-  if (!['all', 'client', 'agent', 'platform'].includes(b.target_type)) throw new HttpError(400, 'Bad target');
+  if (!['all', 'client', 'agent', 'platform', 'group'].includes(b.target_type)) throw new HttpError(400, 'Bad target');
   if (b.target_type !== 'all' && !b.target_id) throw new HttpError(400, 'Pick a target');
   return {
     name: String(b.name || '').trim() || 'Scheduled task', script_id: script.id, target_type: b.target_type,
@@ -645,6 +852,7 @@ route('GET', '/api/schedules', (ctx) => {
 
 route('POST', '/api/schedules', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'policies');
   const s = validateSchedule(ctx.body);
   run(`INSERT INTO schedules(name, script_id, target_type, target_id, interval_minutes, enabled, created_by)
        VALUES(?,?,?,?,?,?,?)`, s.name, s.script_id, s.target_type, s.target_id, s.interval_minutes, s.enabled, u.username);
@@ -654,6 +862,7 @@ route('POST', '/api/schedules', (ctx) => {
 
 route('PUT', '/api/schedules/:id', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'policies');
   const s = validateSchedule(ctx.body);
   run('UPDATE schedules SET name=?, script_id=?, target_type=?, target_id=?, interval_minutes=?, enabled=? WHERE id=?',
     s.name, s.script_id, s.target_type, s.target_id, s.interval_minutes, s.enabled, Number(ctx.params.id));
@@ -662,13 +871,14 @@ route('PUT', '/api/schedules/:id', (ctx) => {
 });
 
 route('POST', '/api/schedules/:id/run', (ctx) => {
-  need(ctx, 'tech');
+  requirePerm(need(ctx, 'tech'), 'policies');
   run('UPDATE schedules SET last_run=NULL WHERE id=?', Number(ctx.params.id));
   return { ok: true };
 });
 
 route('DELETE', '/api/schedules/:id', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'policies');
   run('DELETE FROM schedules WHERE id=?', Number(ctx.params.id));
   audit(u.username, 'schedule.delete', ctx.params.id);
   return { ok: true };
@@ -676,37 +886,130 @@ route('DELETE', '/api/schedules/:id', (ctx) => {
 
 // ---------- alerts ----------
 
+// status: active (open + acknowledged, not snoozed) | snoozed | mine | resolved | all
 route('GET', '/api/alerts', (ctx) => {
-  need(ctx);
+  const u = need(ctx);
   const status = ctx.query.get('status') || 'active';
-  const where = status === 'active' ? "WHERE al.status IN ('open','ack')" : status === 'all' ? '' : 'WHERE al.status=?';
-  const params = status === 'active' || status === 'all' ? [] : [status];
-  return all(`SELECT al.*, a.hostname, c.name AS client_name FROM alerts al JOIN agents a ON a.id=al.agent_id
-              LEFT JOIN clients c ON c.id=a.client_id ${where} ORDER BY al.updated_at DESC LIMIT 500`, ...params);
+  const t = Date.now();
+  const cond = {
+    active: ["al.status IN ('open','ack') AND (al.snooze_until IS NULL OR al.snooze_until <= ?)", [t]],
+    snoozed: ["al.status IN ('open','ack') AND al.snooze_until > ?", [t]],
+    mine: ["al.status IN ('open','ack') AND al.assigned_to=?", [u.username]],
+    all: ['1=1', []],
+  }[status] || ['al.status=?', [status]];
+  const days = clampInt(ctx.query.get('days'), 0, 3650, 0);
+  const where = [cond[0], scopeSql('a.client_id')];
+  const p = [...cond[1]];
+  if (days) { where.push('al.created_at > ?'); p.push(t - days * 86400000); }
+  return all(`SELECT al.*, a.hostname, a.site, c.name AS client_name FROM alerts al JOIN agents a ON a.id=al.agent_id
+              LEFT JOIN clients c ON c.id=a.client_id WHERE ${where.join(' AND ')} ORDER BY al.updated_at DESC LIMIT ${status === 'all' || status === 'resolved' ? 5000 : 500}`, ...p);
 });
 
 route('POST', '/api/alerts/:id/:action', (ctx) => {
   const u = need(ctx, 'tech');
   const { id, action } = ctx.params;
-  if (action === 'ack') run("UPDATE alerts SET status='ack', updated_at=? WHERE id=? AND status='open'", Date.now(), Number(id));
-  else if (action === 'resolve') run("UPDATE alerts SET status='resolved', resolved_at=?, updated_at=? WHERE id=?", Date.now(), Date.now(), Number(id));
-  else throw new HttpError(400, 'Unknown action');
-  audit(u.username, `alert.${action}`, id);
+  const al = get('SELECT al.*, a.client_id AS a_client FROM alerts al JOIN agents a ON a.id=al.agent_id WHERE al.id=?', Number(id));
+  if (!al || !inScope(al.a_client)) throw new HttpError(404, 'Alert not found');
+  const t = Date.now();
+  if (action === 'ack') run("UPDATE alerts SET status='ack', ack_by=?, ack_at=?, updated_at=? WHERE id=? AND status='open'", u.username, t, t, al.id);
+  else if (action === 'resolve') run("UPDATE alerts SET status='resolved', resolved_at=?, updated_at=?, resolved_by=? WHERE id=?", t, t, u.username, al.id);
+  else if (action === 'assign') {
+    const to = String(ctx.body.username || '').trim();
+    if (to && !get('SELECT id FROM users WHERE username=?', to)) throw new HttpError(400, 'Unknown user');
+    run('UPDATE alerts SET assigned_to=?, updated_at=? WHERE id=?', to || null, t, al.id);
+  } else if (action === 'snooze') {
+    const mins = clampInt(ctx.body.minutes, 0, 60 * 24 * 30, 60);
+    run('UPDATE alerts SET snooze_until=?, updated_at=? WHERE id=?', mins ? t + mins * 60000 : null, t, al.id);
+  } else throw new HttpError(400, 'Unknown action');
+  audit(u.username, `alert.${action}`, `${id}${ctx.body?.username ? ` → ${ctx.body.username}` : ''}${ctx.body?.minutes ? ` (${ctx.body.minutes} min)` : ''}`);
+  return { ok: true };
+});
+
+// ---------- alert routing rules (who hears about which alerts) ----------
+
+const cleanRule = (b) => {
+  const name = String(b.name || '').trim().slice(0, 100);
+  if (!name) throw new HttpError(400, 'Name is required');
+  const m = b.match || {};
+  const SEV = ['info', 'warning', 'critical'];
+  const match = {
+    clients: (Array.isArray(m.clients) ? m.clients : []).map(Number).filter(Number.isInteger),
+    sites: (Array.isArray(m.sites) ? m.sites : String(m.sites || '').split(',')).map((s) => String(s).trim()).filter(Boolean).slice(0, 50),
+    tags: cleanTags(m.tags),
+    severities: (Array.isArray(m.severities) ? m.severities : []).filter((s) => SEV.includes(s)),
+    types: String(m.types || '').replace(/[^\w:*,\s.-]/g, '').slice(0, 300),
+  };
+  const webhook = String(b.webhook || '').trim();
+  if (webhook && !/^https?:\/\/\S+$/i.test(webhook)) throw new HttpError(400, 'Webhook must be an http(s) URL');
+  const assign = String(b.assign_to || '').trim();
+  if (assign && !get('SELECT id FROM users WHERE username=?', assign)) throw new HttpError(400, 'Assign to: unknown user');
+  return {
+    name, enabled: b.enabled === false ? 0 : 1, match: JSON.stringify(match), email: String(b.email || '').slice(0, 500), webhook: webhook.slice(0, 500),
+    assign_to: assign || null, ticket: b.ticket ? 1 : 0, escalate_minutes: clampInt(b.escalate_minutes, 0, 10080, 0),
+    escalate_email: String(b.escalate_email || '').slice(0, 500), stop: b.stop ? 1 : 0,
+  };
+};
+route('GET', '/api/notify-rules', (ctx) => { need(ctx, 'admin'); return all('SELECT * FROM notify_rules ORDER BY position, id').map((r) => ({ ...r, match: JSON.parse(r.match || '{}') })); });
+route('POST', '/api/notify-rules', (ctx) => {
+  const u = need(ctx, 'admin');
+  const r = cleanRule(ctx.body);
+  const pos = (get('SELECT MAX(position) AS p FROM notify_rules').p || 0) + 1;
+  const res = run(`INSERT INTO notify_rules(name, enabled, position, match, email, webhook, assign_to, ticket, escalate_minutes, escalate_email, stop, created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, r.name, r.enabled, pos, r.match, r.email, r.webhook, r.assign_to, r.ticket, r.escalate_minutes, r.escalate_email, r.stop, Date.now());
+  audit(u.username, 'notify-rule.create', r.name);
+  return { id: Number(res.lastInsertRowid) };
+});
+route('PUT', '/api/notify-rules/:id', (ctx) => {
+  const u = need(ctx, 'admin');
+  const r = cleanRule(ctx.body);
+  run('UPDATE notify_rules SET name=?, enabled=?, match=?, email=?, webhook=?, assign_to=?, ticket=?, escalate_minutes=?, escalate_email=?, stop=? WHERE id=?',
+    r.name, r.enabled, r.match, r.email, r.webhook, r.assign_to, r.ticket, r.escalate_minutes, r.escalate_email, r.stop, Number(ctx.params.id));
+  audit(u.username, 'notify-rule.update', r.name);
+  return { ok: true };
+});
+route('DELETE', '/api/notify-rules/:id', (ctx) => {
+  const u = need(ctx, 'admin');
+  run('DELETE FROM notify_rules WHERE id=?', Number(ctx.params.id));
+  audit(u.username, 'notify-rule.delete', ctx.params.id);
+  return { ok: true };
+});
+route('POST', '/api/settings/test-email', async (ctx) => {
+  const u = need(ctx, 'admin');
+  const to = String(ctx.body.to || '').trim() || get('SELECT email FROM users WHERE id=?', u.id)?.email;
+  if (!to) throw new HttpError(400, 'Enter an address to send the test to');
+  try { await sendMail({ to, subject: 'HostPilot test email', text: 'This is a test email from HostPilot RMM. Email is set up correctly.\n\n— HostPilot' }); }
+  catch (e) { throw new HttpError(502, e.message); }
   return { ok: true };
 });
 
 // ---------- settings, users, audit ----------
 
+// passwords and client secrets never leave the server: the console sees "********" and sending that back keeps them
+const SECRET_SETTINGS = ['smtp_pass', 'oidc_client_secret'];
+const maskSettings = (s) => Object.fromEntries(Object.entries(s).map(([k, v]) => [k, SECRET_SETTINGS.includes(k) && v ? '********' : v]));
 route('GET', '/api/settings', (ctx) => {
   need(ctx, 'admin');
-  return { settings: getSettings(), defaults: SETTING_DEFAULTS, agent_versions: AGENT_VERSIONS };
+  return { settings: maskSettings(getSettings()), defaults: maskSettings(SETTING_DEFAULTS), agent_versions: AGENT_VERSIONS };
 });
 
 route('PUT', '/api/settings', (ctx) => {
   const u = need(ctx, 'admin');
-  saveSettings(ctx.body || {});
-  audit(u.username, 'settings.update', Object.keys(ctx.body || {}).join(', '));
-  return getSettings();
+  const b = { ...(ctx.body || {}) };
+  for (const k of SECRET_SETTINGS) if (b[k] === '********') delete b[k];
+  if (b.custom_fields !== undefined) {
+    let defs = [];
+    try { defs = typeof b.custom_fields === 'string' ? JSON.parse(b.custom_fields || '[]') : b.custom_fields; } catch { throw new HttpError(400, 'Custom fields: invalid list'); }
+    const keyOf = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^[^a-z]+|_+$/g, '').slice(0, 31);
+    b.custom_fields = JSON.stringify((Array.isArray(defs) ? defs : []).map((f) => ({ key: keyOf(f.key) || keyOf(f.label), label: String(f.label || f.key || '').slice(0, 60) }))
+      .filter((f, i, arr) => f.key && f.label && arr.findIndex((x) => x.key === f.key) === i).slice(0, 30));
+  }
+  // requiring 2FA for everyone: the admin doing it must have it, or they'd lock themselves out of the settings
+  if (Number(b.require_2fa) === 1 && !u.api_key && !get('SELECT totp_on FROM users WHERE id=?', u.id)?.totp_on && !get('SELECT sso_subject FROM users WHERE id=?', u.id)?.sso_subject) {
+    throw new HttpError(400, 'Set up two-factor sign-in for your own account first (Settings → My account), then require it for everyone');
+  }
+  saveSettings(b);
+  audit(u.username, 'settings.update', Object.keys(b).join(', '));
+  return maskSettings(getSettings());
 });
 
 route('POST', '/api/settings/test-webhook', async (ctx) => {
@@ -723,9 +1026,31 @@ route('POST', '/api/settings/test-webhook', async (ctx) => {
 });
 
 route('GET', '/api/users', (ctx) => {
-  need(ctx, 'admin');
-  return all('SELECT id, username, role, created_at, last_login FROM users ORDER BY username');
+  const u = need(ctx);
+  // technicians need the list for "assign to"; only admins see the account details
+  if (u.role !== 'admin') return all('SELECT id, username, role FROM users WHERE disabled=0 OR disabled IS NULL ORDER BY username');
+  return all('SELECT id, username, role, email, disabled, totp_on, scope, perms, sso_subject, created_at, last_login FROM users ORDER BY username')
+    .map((x) => ({ ...x, disabled: !!x.disabled, totp_on: !!x.totp_on, sso: !!x.sso_subject, sso_subject: undefined, scope: JSON.parse(x.scope || '[]'), perms: JSON.parse(x.perms || '{}') }));
 });
+route('GET', '/api/permissions', (ctx) => { need(ctx); return PERMS; });
+
+/** scope: [client ids] (empty = all customers); perms: {remote:false, …} only the ones taken away */
+function applyAccess(target, b) {
+  if (b.scope !== undefined) {
+    const ids = (Array.isArray(b.scope) ? b.scope : []).map(Number).filter((n) => Number.isInteger(n) && get('SELECT id FROM clients WHERE id=?', n));
+    run('UPDATE users SET scope=? WHERE id=?', ids.length ? JSON.stringify(ids) : null, target.id);
+  }
+  if (b.perms !== undefined) {
+    const p = Object.fromEntries(Object.keys(PERMS).filter((k) => b.perms?.[k] === false).map((k) => [k, false]));
+    run('UPDATE users SET perms=? WHERE id=?', Object.keys(p).length ? JSON.stringify(p) : null, target.id);
+  }
+  if (b.email !== undefined) {
+    const e = String(b.email || '').trim();
+    if (e && !parseAddresses(e).length) throw new HttpError(400, 'That email address looks wrong');
+    run('UPDATE users SET email=? WHERE id=?', e || null, target.id);
+  }
+}
+const revokeAccess = (id) => { run('DELETE FROM sessions WHERE user_id=?', id); run('DELETE FROM mobile_devices WHERE user_id=?', id); run('DELETE FROM login_tickets WHERE user_id=?', id); };
 
 route('POST', '/api/users', (ctx) => {
   const u = need(ctx, 'admin');
@@ -734,7 +1059,8 @@ route('POST', '/api/users', (ctx) => {
   if (!password || password.length < 10) throw new HttpError(400, 'Password must be at least 10 characters');
   if (!ROLE_RANK[role]) throw new HttpError(400, 'Bad role');
   if (get('SELECT id FROM users WHERE username=?', username)) throw new HttpError(409, 'Username taken');
-  run('INSERT INTO users(username, password_hash, role, created_at) VALUES(?,?,?,?)', username, hashPassword(password), role, Date.now());
+  const r = run('INSERT INTO users(username, password_hash, role, created_at) VALUES(?,?,?,?)', username, hashPassword(password), role, Date.now());
+  applyAccess({ id: Number(r.lastInsertRowid) }, ctx.body);
   audit(u.username, 'user.create', `${username} (${role})`);
   return { ok: true };
 });
@@ -754,10 +1080,21 @@ route('PUT', '/api/users/:id', (ctx) => {
   if (password) {
     if (password.length < 10) throw new HttpError(400, 'Password must be at least 10 characters');
     run('UPDATE users SET password_hash=? WHERE id=?', hashPassword(password), target.id);
-    run('DELETE FROM sessions WHERE user_id=?', target.id);
-    run('DELETE FROM mobile_devices WHERE user_id=?', target.id);
+    revokeAccess(target.id);
   }
-  audit(u.username, 'user.update', target.username);
+  applyAccess(target, ctx.body);
+  const changes = [];
+  if (ctx.body.disabled !== undefined) {
+    if (target.id === u.id && ctx.body.disabled) throw new HttpError(400, "You can't disable yourself");
+    if (ctx.body.disabled && target.role === 'admin' && get("SELECT COUNT(*) AS n FROM users WHERE role='admin' AND (disabled=0 OR disabled IS NULL)").n <= 1) throw new HttpError(400, 'Cannot disable the last admin');
+    run('UPDATE users SET disabled=? WHERE id=?', ctx.body.disabled ? 1 : 0, target.id);
+    if (ctx.body.disabled) revokeAccess(target.id);   // signed out everywhere now; API keys stop working too
+    changes.push(ctx.body.disabled ? 'disabled' : 'enabled');
+  }
+  if (ctx.body.sign_out) { revokeAccess(target.id); changes.push('signed out everywhere'); }
+  if (ctx.body.reset_2fa) { run('UPDATE users SET totp_on=0, totp_secret=NULL WHERE id=?', target.id); changes.push('2FA reset'); }
+  if (ctx.body.scope !== undefined || ctx.body.perms !== undefined) changes.push('access changed');
+  audit(u.username, 'user.update', `${target.username}${changes.length ? ` (${changes.join(', ')})` : ''}`);
   return { ok: true };
 });
 
@@ -772,10 +1109,34 @@ route('DELETE', '/api/users/:id', (ctx) => {
   return { ok: true };
 });
 
+// ?q= user/action/detail text, ?action= prefix, ?days=, ?format=csv (everything matching, for export)
 route('GET', '/api/audit', (ctx) => {
   need(ctx, 'admin');
-  return all('SELECT * FROM audit ORDER BY id DESC LIMIT 500');
+  const where = ['1=1'], p = [];
+  const q = String(ctx.query.get('q') || '').trim().slice(0, 100);
+  if (q) { where.push('(username LIKE ? OR action LIKE ? OR detail LIKE ?)'); p.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+  const action = String(ctx.query.get('action') || '').trim();
+  if (action) { where.push('action LIKE ?'); p.push(`${action.replace(/[%_]/g, '')}%`); }
+  const days = clampInt(ctx.query.get('days'), 0, 3650, 0);
+  if (days) { where.push('ts > ?'); p.push(Date.now() - days * 86400000); }
+  const csv = ctx.query.get('format') === 'csv';
+  const rows = all(`SELECT * FROM audit WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${csv ? 200000 : 500}`, ...p);
+  if (!csv) return rows;
+  sendCsv(ctx.res, `hostpilot-audit-${new Date().toISOString().slice(0, 10)}.csv`, ['time', 'user', 'action', 'detail'],
+    rows.map((r) => [new Date(r.ts).toISOString(), r.username, r.action, r.detail]));
 });
+
+/** CSV download (Excel-friendly: BOM, CRLF, quoted fields, no formula injection). */
+export function sendCsv(res, filename, header, rows) {
+  const cell = (v) => {
+    let s = v == null ? '' : String(v);
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const body = '﻿' + [header, ...rows].map((r) => r.map(cell).join(',')).join('\r\n') + '\r\n';
+  res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${filename.replace(/[^\w.-]/g, '_')}"`, 'Cache-Control': 'no-store' });
+  res.end(body);
+}
 
 // ---------- device tasks (files, updates, software, users) ----------
 
@@ -804,6 +1165,7 @@ async function runTask(u, a, task, args, { wait = true, allowInternal = false } 
 
 route('POST', '/api/agents/:id/task', async (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, String(ctx.body.task || '').startsWith('files.') ? 'files' : 'scripts');
   const a = loadAgent(ctx.params.id);
   return runTask(u, a, String(ctx.body.task || ''), ctx.body.args || {}, { wait: ctx.body.wait !== false });
 });
@@ -811,10 +1173,11 @@ route('POST', '/api/agents/:id/task', async (ctx) => {
 // Same task on many devices (no waiting) -> batch page
 route('POST', '/api/tasks', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, String(ctx.body.task || '').startsWith('files.') ? 'files' : 'scripts');
   const { task, args = {} } = ctx.body;
   const def = getTask(String(task || ''));
   const ids = Array.isArray(ctx.body.agent_ids) ? ctx.body.agent_ids.map(String) : [];
-  const agents = ids.map((id) => get('SELECT id, hostname, platform FROM agents WHERE id=?', id)).filter(Boolean);
+  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && inScope(a.client_id));
   if (!agents.length) throw new HttpError(400, 'Select at least one device');
   // validate once per platform up front so errors surface instead of silently skipping
   for (const p of new Set(agents.map((a) => a.platform))) buildTask(task, p, args);
@@ -831,6 +1194,7 @@ route('POST', '/api/tasks', (ctx) => {
 
 route('POST', '/api/agents/:id/files/download', async (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'files');
   const a = loadAgent(ctx.params.id);
   const p = String(ctx.body.path || '');
   if (!p) throw new HttpError(400, 'Path is required');
@@ -852,6 +1216,7 @@ route('GET', '/api/transfers/:id', (ctx) => {
 
 route('POST', '/api/agents/:id/files/upload', async (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'files');
   const a = loadAgent(ctx.params.id);
   const dest = String(ctx.query.get('path') || '');
   if (!dest) throw new HttpError(400, 'Destination path is required');
@@ -906,7 +1271,7 @@ route('POST', '/api/agents/:id/update-agent', (ctx) => {
 route('POST', '/api/agents/update-agent', (ctx) => {
   const u = need(ctx, 'tech');
   const ids = Array.isArray(ctx.body.agent_ids) ? ctx.body.agent_ids.slice(0, 5000).map(String) : [];
-  const agents = ids.map((id) => get('SELECT id, hostname, platform FROM agents WHERE id=?', id)).filter(Boolean);
+  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && inScope(a.client_id));
   if (!agents.length) throw new HttpError(400, 'No devices selected');
   return queueAgentUpdate(u, agents);
 });
@@ -1007,6 +1372,7 @@ route('DELETE', '/api/policies/:id', (ctx) => {
 
 route('POST', '/api/policies/:id/run', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'scripts');
   const p = loadPolicy(ctx.params.id);
   const r = runPolicy(p, u.username, ctx.body.agent_id ? [String(ctx.body.agent_id)] : null);
   audit(u.username, 'policy.run', `${p.name} on ${r.created} device(s)`);
@@ -1126,6 +1492,8 @@ route('PUT', '/api/net-devices/:id', (ctx) => {
     else if (NET_TYPES.includes(ctx.body.type)) run("UPDATE net_devices SET type=?, type_manual=1, reason='Set manually' WHERE id=?", ctx.body.type, d.id);
     else throw new HttpError(400, 'Unknown device type');
   }
+  // watch: alert when it stops answering the network scans
+  if (ctx.body.watch !== undefined) run('UPDATE net_devices SET watch=? WHERE id=?', ctx.body.watch ? 1 : 0, d.id);
   return presentNetDevice(get('SELECT * FROM net_devices WHERE id=?', d.id));
 });
 
@@ -1182,6 +1550,7 @@ route('GET', '/api/agents/:id/live', (ctx) => { need(ctx); return readLive(ctx.p
 
 route('POST', '/api/agents/:id/terminal', (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'terminal');
   const a = loadAgent(ctx.params.id);
   const shell = a.platform === 'windows' ? (ctx.body.shell === 'cmd' ? 'cmd' : 'powershell') : 'bash';
   return createTerminalSession({ id: a.id, hostname: a.hostname, platform: a.platform }, u, shell);
@@ -1231,16 +1600,16 @@ route('GET', '/api/search', (ctx) => {
   const q = String(ctx.query.get('q') || '').trim().toLowerCase().slice(0, 100);
   if (!q) return { devices: [], clients: [], scripts: [], contacts: [] };
   const like = `%${q.replace(/[%_]/g, '')}%`;
-  const devices = all(`${AGENT_SELECT} WHERE lower(a.hostname) LIKE ? OR lower(a.id) LIKE ? OR a.ip_addrs LIKE ? OR lower(COALESCE(a.serial,'')) LIKE ?
-                         OR lower(COALESCE(a.logged_user,'')) LIKE ? OR lower(COALESCE(a.public_ip,'')) LIKE ? OR lower(COALESCE(a.model,'')) LIKE ?
+  const devices = all(`${AGENT_SELECT} WHERE ${scopeSql('a.client_id')} AND (lower(a.hostname) LIKE ? OR lower(a.id) LIKE ? OR a.ip_addrs LIKE ? OR lower(COALESCE(a.serial,'')) LIKE ?
+                         OR lower(COALESCE(a.logged_user,'')) LIKE ? OR lower(COALESCE(a.public_ip,'')) LIKE ? OR lower(COALESCE(a.model,'')) LIKE ?)
                        ORDER BY (lower(a.hostname)=?) DESC, a.hostname COLLATE NOCASE LIMIT 12`, like, like, like, like, like, like, like, q)
     .map((a) => { const p = presentAgent(a); return { id: p.id, hostname: p.hostname, client_name: p.client_name, platform: p.platform, online: p.online, ip: p.ip_addrs[0] || '', logged_user: p.logged_user }; });
   return {
     devices,
-    clients: all('SELECT id, name FROM clients WHERE lower(name) LIKE ? ORDER BY name LIMIT 6', like),
+    clients: all(`SELECT id, name FROM clients WHERE lower(name) LIKE ? AND ${scopeSql('id')} ORDER BY name LIMIT 6`, like),
     scripts: all('SELECT id, name, category, shell FROM scripts WHERE lower(name) LIKE ? OR lower(description) LIKE ? ORDER BY name LIMIT 8', like, like),
     contacts: all(`SELECT ct.id, ct.name, ct.email, ct.client_id, c.name AS client_name FROM contacts ct LEFT JOIN clients c ON c.id=ct.client_id
-                   WHERE lower(ct.name) LIKE ? OR lower(COALESCE(ct.email,'')) LIKE ? ORDER BY ct.name LIMIT 6`, like, like),
+                   WHERE (lower(ct.name) LIKE ? OR lower(COALESCE(ct.email,'')) LIKE ?) AND ${scopeSql('ct.client_id')} ORDER BY ct.name LIMIT 6`, like, like),
   };
 });
 
@@ -1259,7 +1628,7 @@ route('GET', '/api/contacts', (ctx) => {
   need(ctx);
   const cid = ctx.query.get('client_id');
   return all(`SELECT ct.*, c.name AS client_name, (SELECT COUNT(*) FROM agents a WHERE a.contact_id=ct.id) AS devices FROM contacts ct
-              LEFT JOIN clients c ON c.id=ct.client_id ${cid ? 'WHERE ct.client_id=?' : ''} ORDER BY ct.name COLLATE NOCASE`, ...(cid ? [Number(cid)] : [])).map(pubContact);
+              LEFT JOIN clients c ON c.id=ct.client_id WHERE ${scopeSql('ct.client_id')} ${cid ? 'AND ct.client_id=?' : ''} ORDER BY ct.name COLLATE NOCASE`, ...(cid ? [Number(cid)] : [])).map(pubContact);
 });
 route('POST', '/api/contacts', (ctx) => {
   const u = need(ctx, 'tech');
@@ -1302,6 +1671,7 @@ route('GET', '/api/agents/:id/history', (ctx) => {
 
 route('POST', '/api/agents/:id/screenshot', async (ctx) => {
   const u = need(ctx, 'tech');
+  requirePerm(u, 'remote');
   const a = loadAgent(ctx.params.id);
   if (a.platform !== 'windows') throw new HttpError(400, 'Screenshots are available on Windows devices');
   if (!isOnline(a)) throw new HttpError(409, `${a.hostname} is offline`);

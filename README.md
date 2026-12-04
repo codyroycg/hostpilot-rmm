@@ -375,6 +375,102 @@ Set environment variables in `.env`:
 
 Thresholds, check-in interval, retention, warranty alerts, the support portal and the webhook URL are under **Settings** in the UI.
 
+## Users, sign-in and permissions
+
+All of these are under **Settings** in the console.
+
+- **Two-factor sign-in:** each user turns it on under **Settings → My account**, using any TOTP authenticator app. **Settings → Security & sign-in → Two-factor sign-in: Required** makes everyone set it up at their next sign-in. You must have it yourself before you can require it. Admins can reset a user's 2FA if they lose their phone.
+- **Single sign-on (OpenID Connect):** register HostPilot with your identity provider as a web app, with redirect URI `https://<server>/sso/callback`. Then enter the issuer URL, client ID and secret under **Security & sign-in**.
+  - **Matching:** people are matched to HostPilot users by email. Turn on *create an account* to let anyone from your identity provider in, with the role you choose.
+  - **Second factor:** SSO users get theirs from the identity provider.
+- **Who sees and does what (Settings → Users):**
+  - **Role:** viewer, tech or admin.
+  - **Clients:** limits a user to some customers. Everything of other customers simply doesn't exist for them: devices, alerts, tickets, jobs, search and dashboard.
+  - **Per-action permissions for a tech:** remote control, terminal, file transfer, running scripts, and changing policies, monitors, groups and schedules.
+  - **Fleet-wide switches:** under Security, these turn remote control, terminal or file transfer off for everybody.
+- **Disable account:** signs the user out everywhere at once and stops their API keys. Their history stays readable.
+- **Approvals:** a tech's script waits for an admin when it is marked *needs approval*, or when it targets more devices than the limit under Security. Admins with an email address are told.
+- **Audit log (Settings → Audit log):** filter it and export it to CSV. It is kept 365 days unless changed under Security.
+
+## Alerts, email and routing
+
+- **Email:** set up SMTP under **Settings → Email & alerts** (STARTTLS, TLS or an internal relay). "Email every new alert to" sends everything to one address, such as a helpdesk mailbox.
+- **Routing rules:** these send specific alerts elsewhere. They are checked from the top for each new alert.
+  - **Match on:** client, site, tag, severity, alert type (`offline`, `disk`, `monitor:*`, `service:*`, `patch-failed`, `autostart`…).
+  - **Then:** email, post to that rule's own webhook, assign to a person, open a ticket, or stop.
+  - **Recovery:** "resolved" notices go to the same places.
+- **Escalation:** critical alerts nobody acknowledged within N minutes go to the escalation address, once. Rules can escalate their own alerts.
+- **In the Alerts list:**
+  - **Acknowledge:** records who did it and when.
+  - **⋯ → Assign / Snooze:** a snoozed alert leaves the active list and isn't escalated until it wakes up.
+  - **Assigned to me:** the alerts assigned to you.
+  - **Export CSV:** the alert history.
+- **Maintenance mode:** set on the device's Settings tab. It can end by itself after 1 hour to 1 week.
+- **Depends on:** also on the device's Settings tab. Name the router, firewall or host a device reaches the network through. While that device is offline, the ones behind it don't raise offline alerts of their own.
+- **Weekly report:** set an address under **Email & alerts** to get a summary of devices, alerts, patching, failed jobs and stale devices every week.
+
+## Groups, tags, sites and custom fields
+
+- **Tags, site and custom fields:** set them on a device's Settings tab, or for many devices at once (Devices → select → *Edit tags / site*). Define custom fields under **Settings → Custom fields**. An enrollment token can carry a site, so new devices land in the right one.
+- **Device groups (Devices → Groups):** saved filters on client, site, tag, platform, device type, OS, hostname, model, IP, signed-in user, online state, installed software or any custom field. Devices join and leave by themselves.
+  - **Filtering:** pick a group to filter the device list.
+  - **As a target:** use a group for scripts on a schedule (Automation), monitors, configuration policies and patch policies.
+  - **Exceptions:** those three can also list devices they never apply to.
+- **Staged patch rollout:** give a pilot group's patch policy no delay and the broad policy *approve only after N days* (for example 7). Put the pilot policy above the broad one, so the pilot devices take updates first.
+- **Device health (Devices → Health):** possible duplicate records (same serial, network adapter or name), devices not seen for 30+ days, agents not up to date, and devices without an inventory.
+- **CSV exports:** devices (all inventory and custom fields), software, missing updates, alerts, jobs and device history. Use the Export buttons, or `GET /api/export/<kind>`.
+
+## Scripts: parameters, secrets, versions, retries
+
+- **Parameters:** each parameter is asked when the script runs and becomes a variable: `$Name` in PowerShell, `Name` in bash/sh/python, `%Name%` in cmd. Mark a parameter *secret* to hide its value in job history and mask it out of the output.
+- **Password vault entries:** write `{{vault:Entry name}}` (or `{{vault:Entry name.username}}`) in a script. HostPilot fills in that entry of the device's client, or a general one, when it sends the job. History keeps the placeholder, and the password is masked out of the output.
+- **Version history:** every save keeps the previous version (the last 50). You can view or restore them.
+- **Who may run it:** admins can make a script admins-only, or make technicians' runs wait for approval.
+- **Retries:** when running a script, *If it fails, try again* retries up to three times.
+
+## Operations
+
+- **Offline devices:** jobs for an offline device are queued and run when it reconnects, for up to 7 days. After that they expire.
+  - **Live features don't queue:** remote control, terminal, the live view and connection monitoring need the device online.
+  - **Reboot and shut down** are only offered for online devices.
+- **Interrupted jobs:** a job that was running when the device went away is marked *lost* once its timeout plus 10 minutes has passed. *Retry on failure* starts it again.
+- **Monitors:** they skip offline devices, except the offline monitor itself, and keep their last state until the device is back.
+- **Agent updates:** agents update themselves when the server's agent changes, but only while no job is running on them. The update is checked against the version's hash before it replaces the running agent.
+
+## Requirements, ports and proxies
+
+- **Server:** Docker, or Node.js 22.13+. One TCP port: 8080 by default, or 80/443 with the bundled Caddy.
+  - **Traffic:** everything is HTTPS. The remote-control viewer and the terminal also use WebSocket upgrades on the same port.
+  - **Behind a proxy:** forward WebSockets for `/ws/remote` and `/ws/terminal`, allow read timeouts of 60 s or more (agents long-poll for up to 30 s), and don't buffer responses.
+- **Agents:** outbound HTTPS to the server only. Nothing listens on the device and no inbound ports are needed.
+  - **Windows:** PowerShell 5.1.
+  - **Linux:** bash, curl and systemd.
+  - **macOS:** bash and curl.
+  - **pfSense / BusyBox:** sh plus curl or wget.
+  - **Android:** Android 8+.
+  - **Web proxies:** agents follow the usual proxy settings of their HTTP client (Windows' default system proxy; curl and wget honour `https_proxy`).
+- **Outbound from the server, optional:**
+  - your SMTP server
+  - webhook URLs
+  - your OpenID Connect provider
+  - DNS for reverse lookups in the connection monitor
+  - GitHub, only if you build the Android app there
+
+## Data, retention and leaving
+
+- **Where data lives:** everything is in one SQLite database in `DATA_DIR` (`/data` in Docker), plus `vault.key` if `VAULT_KEY` isn't set. Back up that folder.
+- **Retention:** these are under Settings.
+  - **Metrics:** 14 days.
+  - **Job output:** 30 days.
+  - **Connection log:** 30 days.
+  - **Audit log:** 365 days.
+  - **Resolved alerts:** 90 days.
+  - **Device history:** 365 days.
+- **Export and offboarding:** use the CSV exports or the REST API (user menu → API reference). Removing a device record deletes its history. *Uninstall agent* removes the agent from the device first.
+- **Availability and support:** HostPilot is self-hosted, so its availability is your server's. There is no vendor service behind it.
+- **Licensing:** it's your own software. There are no per-endpoint, per-technician or module licences, and no feature costs extra.
+- **Feature checklist:** what HostPilot does and doesn't do against a typical RMM evaluation list is in [FEATURES.md](FEATURES.md).
+
 ## Scale notes
 
 A single container with SQLite in WAL mode comfortably handles hundreds to a few thousand agents at the default 60 s check-in. For larger fleets, raise the check-in interval and put the data volume on SSD.

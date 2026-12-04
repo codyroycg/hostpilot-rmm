@@ -4,11 +4,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { match, readBody, sendJson } from './router.js';
 import { HttpError } from './util.js';
+import { runAs, inScope } from './security.js';
+import { get } from './db.js';
 import './db.js';
 import './agent-routes.js';
 import { sessionUser, ensureAdmin } from './api-routes.js';
 import './extra-routes.js';
 import './portal-routes.js';
+import './org-routes.js';
+import './sso.js';
 import { startNetmon } from './netmon.js';
 import { startBackgroundTasks } from './tasks.js';
 import { handleUpgrade } from './remote.js';
@@ -70,7 +74,14 @@ const server = http.createServer(async (req, res) => {
         throw new HttpError(415, 'Expected application/json');
       }
     }
-    const result = await m.handler(ctx);
+    // two-factor required but not set up yet: only the setup itself (and signing out) is allowed
+    if (ctx.user?.needs_2fa_setup && !['/api/me', '/api/me/2fa/setup', '/api/me/2fa/enable', '/api/logout'].includes(pathname)) {
+      throw new HttpError(403, 'Set up two-factor sign-in first (required on this server)');
+    }
+    // customer scope, centrally for every per-device route: another customer's device simply doesn't exist
+    const dev = /^\/api\/agents\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\/|$)/i.exec(pathname);
+    if (dev && ctx.user && !inScope(get('SELECT client_id FROM agents WHERE id=?', dev[1])?.client_id ?? null, ctx.user)) throw new HttpError(404, 'Device not found');
+    const result = await runAs(ctx.user, () => m.handler(ctx));
     if (res.headersSent || res.destroyed) return;
     sendJson(res, 200, result ?? { ok: true });
   } catch (e) {

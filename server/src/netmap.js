@@ -1,6 +1,7 @@
 // Network discovery: store scan results from a probe device and classify what was found.
 import { all, get, run, tx } from './db.js';
 import { HttpError } from './util.js';
+import { openAlert, resolveAlert } from './alerts.js';
 
 // ---------- MAC vendor (OUI) hints for common network, IoT and peripheral makers ----------
 // category: fw firewall · rt router · net switching/routing gear · ap wireless · prn printer · cam camera · nas · voip
@@ -172,6 +173,15 @@ export function ingestScan(job) {
     }
     run('UPDATE networks SET gateway=?, probe_ip=?, hops=?, last_scan_at=?, scan_error=NULL WHERE id=?', gateway, head[3] || '', JSON.stringify(hops), now, n.id);
   });
+  // availability of watched network devices (switches, access points, printers, UPSes…): the alert sits on the probe device
+  const probe = n.probe_agent_id ? get('SELECT * FROM agents WHERE id=?', n.probe_agent_id) : null;
+  if (probe) {
+    for (const d of all('SELECT * FROM net_devices WHERE network_id=? AND watch=1', n.id)) {
+      const label = `${d.name || d.hostname || d.ip}${d.ip ? ` (${d.ip})` : ''}`;
+      if (d.online) resolveAlert(probe, `netdev:${d.id}`, `${label} answers again`);
+      else openAlert(probe, `netdev:${d.id}`, 'warning', `Network device ${label} on ${n.name || n.subnet} did not answer the last scan`);
+    }
+  }
 }
 
 export function presentNetDevice(r) {

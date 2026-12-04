@@ -6,6 +6,7 @@ import { queueJobs, isPolling } from './jobs.js';
 import { buildTask } from './task-catalog.js';
 import { wakeOnLan, agentWakeTarget } from './wol.js';
 import { deviceEvent } from './history.js';
+import { inGroups } from './groups.js';
 
 export const CATEGORIES = [
   ['security', 'Security updates'], ['critical', 'Critical updates'], ['definition', 'Definition updates (antivirus)'],
@@ -52,6 +53,8 @@ export function cleanPatchPolicy(b) {
     clients: (Array.isArray(t.clients) ? t.clients : []).map(Number).filter(Number.isInteger).slice(0, 500),
     classes: (Array.isArray(t.classes) ? t.classes : []).filter((c) => CLASSES.includes(c)),
     agents: (Array.isArray(t.agents) ? t.agents : []).map(String).filter((x) => /^[\w-]{1,64}$/.test(x)).slice(0, 5000),
+    groups: (Array.isArray(t.groups) ? t.groups : []).map(Number).filter((n) => Number.isInteger(n) && get('SELECT id FROM device_groups WHERE id=?', n)),
+    exclude: (Array.isArray(t.exclude) ? t.exclude : []).map(String).filter((x) => /^[\w-]{1,64}$/.test(x)).slice(0, 5000), // exceptions
   };
   const s = b.schedule || {};
   const days = [...new Set((Array.isArray(s.days) ? s.days : []).map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort();
@@ -69,15 +72,19 @@ export function cleanPatchPolicy(b) {
     auto_deny: (Array.isArray(ap.auto_deny) ? ap.auto_deny : []).filter((c) => CAT_IDS.includes(c)),
   };
   approval.auto_deny = approval.auto_deny.filter((c) => !approval.auto_approve.includes(c));
+  // staged rollout: auto-approve an update only once it has been out this many days (pilot policy 0, broad rollout 7…)
+  approval.defer_days = Math.max(0, Math.min(90, Math.round(Number(ap.defer_days) || 0)));
   return { name, enabled: b.enabled === false ? 0 : 1, target, schedule: { days, start, hours }, options, reboot, approval };
 }
 
 const targets = (pol, a) => {
   const t = pol.target || {};
+  if (t.exclude?.includes(a.id)) return false;
   if (t.agents?.length) return t.agents.includes(a.id);
   return (t.platform === 'any' || !t.platform || t.platform === a.platform)
     && (!t.clients?.length || t.clients.includes(a.client_id))
-    && (!t.classes?.length || t.classes.includes(a.device_class || 'desktop'));
+    && (!t.classes?.length || t.classes.includes(a.device_class || 'desktop'))
+    && inGroups(a, t.groups);
 };
 
 /** The policy that applies to a device: its override, else the first matching enabled policy (top of the list wins). */
@@ -98,7 +105,15 @@ export function approvalFor(u, platform, policy, manual) {
   const m = manual.get(ukey(platform, u));
   if (m) return { status: m.status, by: 'manual' };
   const cat = categorize(u);
-  if (policy?.approval?.auto_approve?.includes(cat)) return { status: 'approved', by: 'auto' };
+  if (policy?.approval?.auto_approve?.includes(cat)) {
+    const days = policy.approval.defer_days || 0;
+    if (days) {
+      const seen = get('SELECT first_seen FROM update_seen WHERE uid=?', u.uid)?.first_seen || Date.now();
+      const left = Math.ceil((seen + days * 86400000 - Date.now()) / 86400000);
+      if (left > 0) return { status: 'pending', by: 'deferred', until: seen + days * 86400000, note: `approved automatically in ${left} day(s)` };
+    }
+    return { status: 'approved', by: 'auto' };
+  }
   if (policy?.approval?.auto_deny?.includes(cat)) return { status: 'denied', by: 'auto' };
   return { status: 'pending', by: '' };
 }

@@ -125,7 +125,7 @@ checkin_body() {
 "logged_user":"$(jesc "$users")","os_name":"$(jesc "$name")","os_version":"$(jesc "$ver")","arch":"$(uname -m)",
 "cpu_model":"$(jesc "$(sysctl -n machdep.cpu.brand_string 2>/dev/null)")","cpu_cores":$(sysctl -n hw.logicalcpu),"ram_total":$(sysctl -n hw.memsize),
 "manufacturer":"Apple","model":"$(jesc "$model")","serial":"$(jesc "$serial")",
-"boot_time":$(( ${btime:-0} * 1000 )),"agent_version":"$MY_VERSION",$(net_info)}
+"boot_time":$(( ${btime:-0} * 1000 )),"agent_version":"$MY_VERSION","load_avg":"$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1, $2, $3 }')",$(net_info)}
 EOF
 }
 

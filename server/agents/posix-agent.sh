@@ -164,6 +164,12 @@ wan_ip() {
   fi
 }
 
+# 1, 5 and 15-minute load averages
+load_avg() {
+  if [ "$OS" = FreeBSD ]; then sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1, $2, $3 }'
+  else cut -d' ' -f1-3 $ROOT/proc/loadavg 2>/dev/null; fi
+}
+
 # Will the agent start again after a restart? Checks that its start-up entry is still in place.
 autostart_json() {
   ok=false; where="${BOOT_HOOK:-}"
@@ -334,7 +340,7 @@ checkin_body() {
 "logged_user":"$(jesc "$users")","os_name":"$(jesc "$OS_NAME")","os_version":"$(jesc "$OS_VER")","arch":"$(uname -m)",
 "cpu_model":"$(jesc "$CPU_MODEL")","cpu_cores":${CORES:-1},"ram_total":${mem_total:-0},
 "manufacturer":"$(jesc "$VENDOR")","model":"$(jesc "$MODEL")","serial":"$(jesc "$SERIAL")",
-"boot_time":${BOOT:-0},"agent_version":"$MY_VERSION","wan_ip":"$(jesc "$(wan_ip)")","autostart":$(autostart_json),$(net_info)}
+"boot_time":${BOOT:-0},"agent_version":"$MY_VERSION","load_avg":"$(load_avg)","wan_ip":"$(jesc "$(wan_ip)")","autostart":$(autostart_json),$(net_info)}
 EOF
 }
 

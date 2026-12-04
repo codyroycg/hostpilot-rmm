@@ -1,6 +1,9 @@
 import { all, run, getSettings } from './db.js';
 import { queueJobs, isPolling } from './jobs.js';
-import { openAlert, resolveAlert } from './alerts.js';
+import { openAlert, resolveAlert, alertHousekeeping } from './alerts.js';
+import { mailQuietly } from './mailer.js';
+import { groupMembers } from './groups.js';
+import { onlineWindow } from './util.js';
 import { runMonitors } from './monitors.js';
 import { buildTask } from './task-catalog.js';
 import { policyTargets, buildPolicyScript } from './policies.js';
@@ -80,6 +83,7 @@ function targetsFor(s) {
     case 'client': return all('SELECT id, hostname, platform FROM agents WHERE client_id=?', Number(s.target_id));
     case 'platform': return all('SELECT id, hostname, platform FROM agents WHERE platform=?', s.target_id);
     case 'agent': return all('SELECT id, hostname, platform FROM agents WHERE id=?', s.target_id);
+    case 'group': return groupMembers(s.target_id);
     default: return [];
   }
 }
@@ -149,8 +153,42 @@ function prune() {
   run("DELETE FROM alerts WHERE status='resolved' AND resolved_at < ?", t - 90 * 86400000);
   run('DELETE FROM sessions WHERE expires_at < ?', t);
   run('DELETE FROM portal_sessions WHERE expires_at < ?', t);
-  run('DELETE FROM audit WHERE ts < ?', t - 365 * 86400000);
+  run('DELETE FROM audit WHERE ts < ?', t - Math.max(30, s.audit_retention_days || 365) * 86400000);
   run('DELETE FROM device_events WHERE ts < ?', t - 365 * 86400000);
+}
+
+// Weekly summary email (Settings → Email → Weekly report): fleet health, alerts, patching, failed jobs, stale and duplicate devices.
+function weeklyReport() {
+  const s = getSettings();
+  if (!s.report_email) return;
+  const now = new Date();
+  if (now.getDay() !== Number(s.report_day) || now.getHours() !== Number(s.report_hour)) return;
+  const key = now.toISOString().slice(0, 10);
+  if (all("SELECT value FROM settings WHERE key='report_sent'")[0]?.value === key) return;
+  run("INSERT INTO settings(key, value) VALUES('report_sent', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key);
+  mailQuietly({ to: s.report_email, subject: `HostPilot weekly report ${key}`, text: buildReportText() });
+}
+export function buildReportText() {
+  const t = Date.now(), week = t - 7 * 86400000;
+  const agents = all('SELECT a.*, c.name AS client FROM agents a LEFT JOIN clients c ON c.id=a.client_id');
+  const online = agents.filter((a) => isPolling(a.id) || (a.last_seen && t - a.last_seen < onlineWindow(a)));
+  const stale = agents.filter((a) => a.last_seen && t - a.last_seen > 30 * 86400000);
+  const alerts = all("SELECT severity, COUNT(*) AS n FROM alerts WHERE status IN ('open','ack') GROUP BY severity");
+  const newAlerts = all('SELECT type, COUNT(*) AS n FROM alerts WHERE created_at > ? GROUP BY type ORDER BY n DESC LIMIT 10', week);
+  const failed = all("SELECT j.name, a.hostname, j.status FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.created_at > ? AND j.status IN ('failed','timeout','lost') ORDER BY j.created_at DESC LIMIT 15", week);
+  const pending = agents.reduce((p, a) => p + (a.pending_updates || 0), 0);
+  const reboot = agents.filter((a) => a.reboot_required).length;
+  const lines = [
+    `HostPilot weekly report — ${new Date().toUTCString()}`, '',
+    `Devices: ${agents.length} (${online.length} online, ${agents.length - online.length} offline)`,
+    `Open alerts: ${alerts.map((x) => `${x.n} ${x.severity}`).join(', ') || 'none'}`,
+    `New alerts this week: ${newAlerts.map((x) => `${x.type} ×${x.n}`).join(', ') || 'none'}`,
+    `Patching: ${pending} pending update(s) across the fleet; ${reboot} device(s) waiting for a restart`,
+    `Failed jobs this week: ${failed.length}${failed.length ? '\n' + failed.map((f) => `  - ${f.hostname}: ${f.name} (${f.status})`).join('\n') : ''}`,
+    `Not seen for 30+ days: ${stale.length}${stale.length ? '\n' + stale.slice(0, 20).map((a) => `  - ${a.hostname}${a.client ? ` (${a.client})` : ''}, last seen ${new Date(a.last_seen).toISOString().slice(0, 10)}`).join('\n') : ''}`,
+    '', 'Details, exports and the full report: Reports and Devices → Health in HostPilot.', '— HostPilot',
+  ];
+  return lines.join('\n');
 }
 
 function safe(name, fn) {
@@ -175,5 +213,7 @@ export function startBackgroundTasks() {
   setInterval(safe('monitors', runMonitors), 60_000);
   setTimeout(safe('monitors', runMonitors), 30_000);
   setInterval(safe('warranty', checkWarranty), 6 * 3600_000);
+  setInterval(safe('alerts', alertHousekeeping), 60_000);
+  setInterval(safe('report', weeklyReport), 5 * 60_000);
   setTimeout(safe('warranty', checkWarranty), 45_000);
 }

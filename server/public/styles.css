@@ -346,6 +346,7 @@ tr.conn-new td { animation: conn-flash 4s ease-out; }
 
 /* policies */
 .rulecard { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--panel-2); }
+.checkgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 2px 12px; max-height: 200px; overflow: auto; padding: 4px 0; }
 .pickgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 4px 12px; max-height: 260px; overflow: auto; margin-top: 8px; padding: 6px; border: 1px solid var(--border); border-radius: 8px; }
 details summary { cursor: pointer; color: var(--accent); }
 table.matrix th.rot { height: 150px; vertical-align: bottom; padding: 4px; white-space: nowrap; }

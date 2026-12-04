@@ -212,6 +212,52 @@ addColumn('agents', 'netmon', 'INTEGER DEFAULT 0'); // 1 = log network connectio
 addColumn('agents', 'wan_ip', 'TEXT');     // firewalls/routers: public address of their own WAN interface (wins over the address the server sees)
 addColumn('agents', 'autostart', 'TEXT');  // pfSense/BusyBox agent: JSON {method, ok} — whether it starts again after a restart
 
+// ---- alert handling, organisation, security, automation (feature audit, Dec 2026) ----
+addColumn('alerts', 'assigned_to', 'TEXT');     // username
+addColumn('alerts', 'ack_by', 'TEXT');
+addColumn('alerts', 'ack_at', 'INTEGER');
+addColumn('alerts', 'snooze_until', 'INTEGER'); // hidden from the open list and not escalated until then
+addColumn('alerts', 'escalated_at', 'INTEGER');
+addColumn('alerts', 'resolved_by', 'TEXT');
+addColumn('alerts', 'client_id', 'INTEGER');
+addColumn('agents', 'maintenance_until', 'INTEGER'); // maintenance mode ends by itself at this time (null = until turned off)
+addColumn('agents', 'parent_id', 'TEXT');         // "depends on": no offline alert while that device (router, host…) is down too
+addColumn('agents', 'tags', 'TEXT');              // JSON ["tag", …]
+addColumn('agents', 'custom', 'TEXT');            // JSON {field: value}
+addColumn('agents', 'site', 'TEXT');              // site / location within the client
+addColumn('agents', 'load_avg', 'TEXT');          // "1.20 0.80 0.50" (Linux, macOS, BSD)
+addColumn('agents', 'boot_prev', 'INTEGER');      // previous boot time, for unexpected-restart detection
+addColumn('agents', 'unexpected_boot', 'INTEGER');
+addColumn('net_devices', 'watch', 'INTEGER DEFAULT 0'); // alert when it stops answering network scans // last restart that HostPilot didn't ask for (power loss, crash, someone pressed Restart)
+addColumn('enroll_tokens', 'site', 'TEXT');       // devices enrolled with this token get this site
+addColumn('users', 'email', 'TEXT');
+addColumn('users', 'disabled', 'INTEGER DEFAULT 0');
+addColumn('users', 'totp_secret', 'TEXT');        // base32; 2FA is on when totp_on=1
+addColumn('users', 'totp_on', 'INTEGER DEFAULT 0');
+addColumn('users', 'scope', 'TEXT');              // JSON [client ids] the user may see (null/[] = all clients)
+addColumn('users', 'perms', 'TEXT');              // JSON {remote, files, terminal, scripts, policies}: false = denied (missing = allowed by role)
+addColumn('users', 'sso_subject', 'TEXT');        // OpenID Connect "sub" once linked
+addColumn('scripts', 'params', 'TEXT');           // JSON [{name, label, default, secret}]
+addColumn('scripts', 'min_role', 'TEXT');         // lowest role allowed to run it (default tech)
+addColumn('scripts', 'needs_approval', 'INTEGER DEFAULT 0');
+addColumn('jobs', 'retries', 'INTEGER DEFAULT 0'); // retries left after a failure
+addColumn('jobs', 'retry_of', 'TEXT');
+addColumn('jobs', 'approved_by', 'TEXT');
+addColumn('jobs', 'secrets', 'TEXT');             // JSON [values] masked out of the output (cleared after the job ends)
+db.exec(`
+CREATE TABLE IF NOT EXISTS notify_rules(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER DEFAULT 1, position INTEGER DEFAULT 0, match TEXT, email TEXT, webhook TEXT,
+  assign_to TEXT, ticket INTEGER DEFAULT 0, escalate_minutes INTEGER DEFAULT 0, escalate_email TEXT, stop INTEGER DEFAULT 0, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS device_groups(
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, rules TEXT NOT NULL, created_by TEXT, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS script_versions(
+  id INTEGER PRIMARY KEY, script_id INTEGER NOT NULL REFERENCES scripts(id) ON DELETE CASCADE, name TEXT, shell TEXT, body TEXT, params TEXT,
+  saved_by TEXT, saved_at INTEGER);
+CREATE INDEX IF NOT EXISTS script_versions_idx ON script_versions(script_id, id);
+CREATE TABLE IF NOT EXISTS update_seen(uid TEXT PRIMARY KEY, first_seen INTEGER);
+CREATE TABLE IF NOT EXISTS login_tickets(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER, tries INTEGER DEFAULT 0);
+`);
+
 const stmtCache = new Map();
 function stmt(sql) {
   let s = stmtCache.get(sql);
@@ -252,6 +298,21 @@ export const SETTING_DEFAULTS = {
   warranty_alert_days: 30, // warn this many days before a device's warranty ends (0 = no warranty alerts)
   portal_enabled: 1,   // end-user self-service portal at /portal
   ticket_from_critical: 0, // 1 = every new critical alert opens a ticket automatically
+  // email (SMTP)
+  smtp_host: '', smtp_port: 587, smtp_security: 'starttls', smtp_user: '', smtp_pass: '', smtp_from: '', smtp_insecure: 0,
+  alert_email: '',          // also email every new alert here (comma separated), on top of the routing rules
+  escalate_minutes: 0,      // critical alerts nobody acknowledged after N minutes go to escalate_email (0 = off)
+  escalate_email: '',
+  // security
+  require_2fa: 0,           // 1 = every console user must set up two-factor sign-in
+  allow_remote: 1, allow_terminal: 1, allow_files: 1, // fleet-wide switches (0 = nobody can start these)
+  audit_retention_days: 365,
+  approval_devices: 0,      // a script/command on more than N devices needs an admin's approval (0 = off)
+  custom_fields: '',        // JSON [{key, label}] shown on every device
+  // single sign-on (OpenID Connect)
+  oidc_issuer: '', oidc_client_id: '', oidc_client_secret: '', oidc_label: 'Single sign-on', oidc_auto_create: 0, oidc_default_role: 'viewer',
+  // scheduled report email
+  report_email: '', report_day: 1, report_hour: 7, // weekday (0 = Sunday) and hour; report_email empty = off
 };
 
 export function getSettings() {

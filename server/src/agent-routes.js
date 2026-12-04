@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { route, sendText, clientIp, publicUrl } from './router.js';
 import { get, run, tx, getSettings } from './db.js';
 import { HttpError, uuid, randHex, sha256, safeEqualHex, truncate, clampInt, PLATFORMS, isPublicIp } from './util.js';
-import { addWaiter, claimJobs } from './jobs.js';
+import { addWaiter, claimJobs, queueJobs, maskSecrets } from './jobs.js';
 import { evaluateThresholds, resolveAlert, openAlert } from './alerts.js';
 import { policyServicesFor } from './policies.js';
 import { onJobFinished } from './job-results.js';
@@ -14,7 +14,7 @@ import { hostInput, hostOutput, hostClose } from './terminal.js';
 import { liveSample } from './live.js';
 import { chatTokenFor, devicePoll, deviceSend } from './chat.js';
 import { buildPkg } from './pkg.js';
-import { recordCheckinChanges, recordSoftwareChanges } from './history.js';
+import { recordCheckinChanges, recordSoftwareChanges, deviceEvent } from './history.js';
 import { agentRoles, roleServices } from './roles.js';
 import { receiveShot } from './screenshots.js';
 import { monitorServicesFor } from './monitors.js';
@@ -130,9 +130,9 @@ route('POST', '/api/agent/enroll', (ctx) => {
   const id = uuid();
   const secret = randHex(32);
   tx(() => {
-    run(`INSERT INTO agents(id, client_id, secret_hash, hostname, platform, enrolled_at, last_seen, public_ip, want_inventory)
-         VALUES(?,?,?,?,?,?,?,?,1)`, id, t.client_id, sha256(secret), str(hostname, 255) || 'unknown', platform,
-    Date.now(), Date.now(), clientIp(ctx.req));
+    run(`INSERT INTO agents(id, client_id, secret_hash, hostname, platform, enrolled_at, last_seen, public_ip, want_inventory, site)
+         VALUES(?,?,?,?,?,?,?,?,1,?)`, id, t.client_id, sha256(secret), str(hostname, 255) || 'unknown', platform,
+    Date.now(), Date.now(), clientIp(ctx.req), t.site || null);
     run('UPDATE enroll_tokens SET uses=uses+1 WHERE token=?', t.token);
   });
   console.log(`[enroll] ${platform} agent ${hostname} (${id})`);
@@ -186,6 +186,21 @@ route('POST', '/api/agent/checkin', (ctx) => {
   if (b.chassis !== undefined || b.is_virtual !== undefined) {
     fields.device_class = deviceClass({ chassis: Array.isArray(b.chassis) ? b.chassis.map(Number) : [], virtual: b.is_virtual === true || b.is_virtual === 'true',
       pcType: num(b.pc_type), platform: a.platform, os: fields.os_name || a.os_name || '', macModel: str(b.mac_model, 100) || '', form: str(b.form, 20) || '' });
+  }
+  // load averages (Linux, macOS, BSD): "1.20 0.80 0.50"
+  if (b.load_avg != null) {
+    const l = String(b.load_avg).trim().split(/[\s,]+/).slice(0, 3).map(Number);
+    if (l.length === 3 && l.every((x) => Number.isFinite(x) && x >= 0 && x < 100000)) fields.load_avg = l.map((x) => x.toFixed(2)).join(' ');
+  }
+  // restarted, and not because HostPilot asked for it? (patches, Reboot button, agent update don't count)
+  if (fields.boot_time && a.boot_time && fields.boot_time > a.boot_time + 120000) {
+    fields.boot_prev = a.boot_time;
+    const ours = get(`SELECT 1 FROM jobs WHERE agent_id=? AND created_at > ? AND created_at < ? AND (task IN ('power.reboot','updates.install','updates.uninstall') OR shell='_update') LIMIT 1`,
+      a.id, fields.boot_time - 6 * 3600000, fields.boot_time + 60000);
+    if (!ours) {
+      fields.unexpected_boot = fields.boot_time;
+      try { deviceEvent(a.id, 'power', `Restarted outside HostPilot at ${new Date(fields.boot_time).toISOString().slice(0, 16).replace('T', ' ')} UTC (power loss, crash, update or someone restarted it)`); } catch { /* history is best effort */ }
+    }
   }
   // firewalls and routers know their own WAN address; use it as the public IP when it is one
   if (b.wan_ip !== undefined) {
@@ -338,13 +353,21 @@ route('GET', '/api/agent/poll', async (ctx) => {
 });
 
 function finishJob(a, jobId, { code, stdout, stderr, timedOut }) {
-  const job = get('SELECT id, agent_id, status, shell, body FROM jobs WHERE id=?', String(jobId || ''));
+  const job = get('SELECT * FROM jobs WHERE id=?', String(jobId || ''));
   if (!job || job.agent_id !== a.id) throw new HttpError(404, 'Unknown job');
   if (job.status === 'cancelled') return { ok: true };
-  stdout = truncate(stdout); stderr = truncate(stderr);
+  // secrets the job was given (script parameters, vault entries) never reach the stored output
+  const secrets = (() => { try { return JSON.parse(job.secrets || '[]'); } catch { return []; } })();
+  stdout = truncate(maskSecrets(stdout, secrets)); stderr = truncate(maskSecrets(stderr, secrets));
   const status = timedOut ? 'timeout' : code === 0 ? 'success' : 'failed';
-  run('UPDATE jobs SET status=?, exit_code=?, stdout=?, stderr=?, finished_at=? WHERE id=?',
+  run('UPDATE jobs SET status=?, exit_code=?, stdout=?, stderr=?, finished_at=?, secrets=NULL WHERE id=?',
     status, code, stdout, stderr, Date.now(), job.id);
+  // retry a failed run (the copy carries one retry less)
+  if ((status === 'failed' || status === 'timeout') && job.retries > 0 && !job.shell.startsWith('_')) {
+    queueJobs({ agents: [a], name: job.name.replace(/ \(retry \d+\)$/, '') + ` (retry ${(job.retry_of ? (get('SELECT COUNT(*) AS n FROM jobs WHERE retry_of=?', job.retry_of).n) : 0) + 1})`,
+      shell: job.shell, body: job.body, displayBody: job.display_body, timeout: job.timeout, scriptId: job.script_id, createdBy: job.created_by, task: job.task,
+      retries: job.retries - 1, retryOf: job.retry_of || job.id, secrets });
+  }
   onJobFinished(job.id);
   // a phone that can't start remote control says so right away instead of the viewer waiting for a timeout
   if (job.shell === '_remote' && status !== 'success') {

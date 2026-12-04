@@ -121,6 +121,16 @@ export const TASKS = {
   'files.put': { internal: true, title: (a) => `Upload to ${a.path}`, timeout: 7200, args: (a) => ({ path: S(a.path), url: S(a.url) }) },
 
   'updates.scan': { title: () => 'Scan for OS updates', timeout: 3600, wait: 0, args: () => ({}) },
+  // roll back an installed Windows update (wusa); only works for updates Windows allows to be removed
+  'updates.uninstall': {
+    title: (a) => `Uninstall update KB${a.kb}${a.reboot === '1' ? ' + reboot' : ''}`, timeout: 3600, wait: 0,
+    args: (a) => {
+      const kb = String(a.kb || '').trim().replace(/^KB/i, '');
+      if (!/^\d{6,8}$/.test(kb)) throw new HttpError(400, 'Enter the update number, like KB5034441');
+      return { kb, reboot: flag(a.reboot) || '0' };
+    },
+  },
+  'updates.history': { title: () => 'Installed update history', timeout: 300, wait: 60, args: () => ({}) },
   'updates.install': {
     title: (a) => (a.ids === 'all' ? 'Install all OS updates' : `Install ${a.ids.split(',').length} OS update(s)`) + (a.reboot === '1' ? ' + reboot' : ''),
     timeout: 14400, wait: 0,

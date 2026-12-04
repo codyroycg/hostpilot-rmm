@@ -182,7 +182,7 @@ checkin_body() {
 "logged_user":"$(jesc "$users")","os_name":"$(jesc "$os_name")","os_version":"$(jesc "$os_ver")","arch":"$(uname -m)",
 "cpu_model":"$(jesc "$cpu_model")","cpu_cores":${cores:-1},"ram_total":$(( ${mem_total:-0} * 1024 )),
 "manufacturer":"$(jesc "$vendor")","model":"$(jesc "$model")","serial":"$(jesc "$serial")",
-"boot_time":${btime:-0},"agent_version":"$MY_VERSION",$(net_info)}
+"boot_time":${btime:-0},"agent_version":"$MY_VERSION","load_avg":"$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)",$(net_info)}
 EOF
 }
 

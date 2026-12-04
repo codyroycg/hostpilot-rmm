@@ -156,6 +156,42 @@ function confirmDialog(message, { okLabel = 'Confirm', danger = false } = {}) {
   });
 }
 
+/**
+ * A dialog with a form. submit(data, form) runs on OK: its result resolves the promise; if it throws, the error shows
+ * in the dialog and it stays open. Cancel resolves null. data: field values (checkboxes true/false, multi-selects arrays).
+ */
+function formModal(title, bodyHtml, { okLabel = 'Save', submit = (d) => d, wide = false, danger = false } = {}) {
+  return new Promise((resolve) => {
+    const m = openModal(title, `<form id="fm-form">${bodyHtml}<div class="error-text" id="fm-err"></div><button type="submit" class="hidden"></button></form>`, {
+      wide, foot: `<button class="btn" data-k="cancel">Cancel</button><button class="btn ${danger ? 'danger solid' : 'primary'}" data-k="ok">${esc(okLabel)}</button>`,
+    });
+    const form = $('#fm-form', m);
+    const data = () => {
+      const d = {};
+      for (const el of form.elements) {
+        if (!el.name) continue;
+        if (el.type === 'checkbox') { if (el.dataset.multi) { (d[el.name] ||= []); if (el.checked) d[el.name].push(el.value); } else d[el.name] = el.checked; }
+        else if (el.multiple) d[el.name] = [...el.selectedOptions].map((o) => o.value);
+        else if (el.type === 'radio') { if (el.checked) d[el.name] = el.value; }
+        else d[el.name] = el.value;
+      }
+      return d;
+    };
+    const ok = async () => {
+      const btn = $('[data-k="ok"]', m); btn.disabled = true;
+      try { const r = await submit(data(), form); closeModal(); resolve(r ?? true); }
+      catch (e) { $('#fm-err', m).textContent = e.message; btn.disabled = false; }
+    };
+    form.addEventListener('submit', (e) => { e.preventDefault(); ok(); });
+    m.addEventListener('click', (e) => {
+      const k = e.target.closest('[data-k]')?.dataset.k;
+      if (k === 'ok') ok();
+      else if (k === 'cancel') { closeModal(); resolve(null); }
+    });
+    form.querySelector('input:not([type=hidden]),select,textarea')?.focus();
+  });
+}
+
 // ---------------- chart ----------------
 // network speeds are shown in bits per second, like link speeds
 function fmtBits(bps) {
@@ -286,7 +322,10 @@ const ROUTES = [
   [/^#\/policies\/(\d+)\/edit$/, pagePolicyEdit, 'Edit policy'],
   [/^#\/policies\/(\d+)$/, pagePolicy, 'Policy'],
   [/^#\/network\/(\d+)(?:\/(\w+))?$/, pageNetwork, 'Network'],
-  [/^#\/settings$/, pageSettings, 'Settings'],
+  [/^#\/settings(?:\/(\w+))?$/, pageSettings, 'Settings'],
+  [/^#\/devices-health$/, pageDeviceHealth, 'Device health'],
+  [/^#\/groups$/, pageGroups, 'Device groups'],
+  [/^#\/api$/, pageApiReference, 'API reference'],
 ];
 
 async function router() {
@@ -318,23 +357,84 @@ async function router() {
 }
 
 // ---------------- login ----------------
+/** may the signed-in user do this action? (server enforces it too) */
+const allowed = (perm) => state.user?.can?.[perm] !== false;
+
+async function startApp() {
+  state.user = await api('GET', '/api/me');
+  if (state.user.needs_2fa_setup) return renderTwoFactorSetup({ forced: true });
+  await loadPrefs();
+  renderShell(); router();
+}
+
 function renderLogin() {
   clearTimers();
+  const ssoErr = /sso_error=([^&]+)/.exec(location.hash)?.[1];
   $('#root').innerHTML = `<div class="login-wrap"><form class="card login" id="login-form">
     <div class="brand"><img src="/favicon.svg" alt="">HostPilot RMM</div>
-    <div class="field"><label for="lu">Username</label><input id="lu" name="username" type="text" autocomplete="username" required autofocus></div>
-    <div class="field"><label for="lp">Password</label><input id="lp" name="password" type="password" autocomplete="current-password" required></div>
-    <div class="error-text" id="login-err"></div>
-    <button class="btn primary" style="width:100%;justify-content:center">Sign in</button></form></div>`;
+    <div id="login-step1">
+      <div class="field"><label for="lu">Username</label><input id="lu" name="username" type="text" autocomplete="username" required autofocus></div>
+      <div class="field"><label for="lp">Password</label><input id="lp" name="password" type="password" autocomplete="current-password" required></div>
+    </div>
+    <div id="login-step2" class="hidden">
+      <p class="small muted" style="margin-top:0">Enter the 6-digit code from your authenticator app.</p>
+      <div class="field"><label for="lc">Code</label><input id="lc" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7"></div>
+    </div>
+    <div class="error-text" id="login-err">${ssoErr ? esc(decodeURIComponent(ssoErr)) : ''}</div>
+    <button class="btn primary" style="width:100%;justify-content:center" id="login-btn">Sign in</button>
+    <div id="login-sso"></div></form></div>`;
+  if (ssoErr) history.replaceState(null, '', '#/');
+  api('GET', '/api/sso/config').then((c) => {
+    if (c.enabled) $('#login-sso').innerHTML = `<div class="small muted" style="text-align:center;margin:12px 0 8px">or</div>
+      <a class="btn" style="width:100%;justify-content:center" href="/sso/login">${esc(c.label || 'Single sign-on')}</a>`;
+  }).catch(() => {});
+  let ticket = null;
   $('#login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = new FormData(e.target);
     try {
-      state.user = await api('POST', '/api/login', { username: f.get('username'), password: f.get('password') });
-      await loadPrefs();
-      renderShell(); router();
-    } catch (err) { $('#login-err').textContent = err.message; }
+      if (ticket) {
+        await api('POST', '/api/login/totp', { ticket, code: f.get('code') });
+      } else {
+        const r = await api('POST', '/api/login', { username: f.get('username'), password: f.get('password') });
+        if (r.totp_required) {
+          ticket = r.ticket;
+          $('#login-step1').classList.add('hidden'); $('#login-step2').classList.remove('hidden');
+          $('#login-btn').textContent = 'Verify'; $('#login-err').textContent = ''; $('#lc').focus();
+          return;
+        }
+      }
+      await startApp();
+    } catch (err) {
+      $('#login-err').textContent = err.message;
+      if (ticket && /expired/i.test(err.message)) { ticket = null; renderLogin(); }
+    }
   });
+}
+
+/** Two-factor setup: shown on its own when the server requires 2FA, or in a dialog from the account settings. */
+async function renderTwoFactorSetup({ forced = false } = {}) {
+  const r = await api('POST', '/api/me/2fa/setup');
+  const html = `<p class="small">${forced ? 'This server requires two-factor sign-in. ' : ''}Scan or add this key in an authenticator app
+      (Microsoft Authenticator, Google Authenticator, 1Password, Bitwarden…), then enter the 6-digit code it shows.</p>
+    <div class="field"><label>Key</label><div class="copybox"><code style="letter-spacing:1px">${esc(r.secret.replace(/(.{4})/g, '$1 ').trim())}</code>
+      <button type="button" class="btn sm" data-action="copy" data-text="${esc(r.secret)}">Copy</button></div></div>
+    <p class="small"><a href="${esc(r.uri)}">Open in an authenticator app on this device</a></p>
+    <div class="field"><label>Code from the app</label><input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required></div>
+    <div class="error-text" id="tfa-err"></div>`;
+  if (forced) {
+    $('#root').innerHTML = `<div class="login-wrap"><form class="card login" id="tfa-form"><div class="brand"><img src="/favicon.svg" alt="">Set up two-factor sign-in</div>
+      ${html}<button class="btn primary" style="width:100%;justify-content:center">Turn on</button>
+      <button type="button" class="btn" style="width:100%;justify-content:center;margin-top:8px" data-action="logout">Sign out</button></form></div>`;
+    $('#tfa-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try { await api('POST', '/api/me/2fa/enable', { code: new FormData(e.target).get('code') }); toast('Two-factor sign-in is on'); await startApp(); }
+      catch (err) { $('#tfa-err').textContent = err.message; }
+    });
+    return;
+  }
+  const f = await formModal('Two-factor sign-in', html, { okLabel: 'Turn on', submit: (d) => api('POST', '/api/me/2fa/enable', { code: d.code }) });
+  if (f) { toast('Two-factor sign-in is on. You will be asked for a code when you sign in.'); state.user.totp_on = true; }
 }
 
 // ---------------- dashboard ----------------
@@ -825,13 +925,15 @@ function netDeviceModal(d, onSaved) {
     ${can('tech') ? `<form id="nd-form" style="margin-top:14px"><div class="form-grid">
       <div class="field"><label>Name</label><input type="text" name="name" maxlength="100" value="${esc(d.name || '')}" placeholder="${esc(d.hostname || d.ip)}"></div>
       <div class="field"><label>Type</label><select name="type"><option value="auto">Automatic (${esc((NET_TYPE_INFO[d.type] || [''])[0])})</option>
-        ${NET_ORDER.map((t) => `<option value="${t}" ${d.type_manual && d.type === t ? 'selected' : ''}>${NET_TYPE_INFO[t][0]}</option>`).join('')}</select></div></div></form>` : ''}`,
+        ${NET_ORDER.map((t) => `<option value="${t}" ${d.type_manual && d.type === t ? 'selected' : ''}>${NET_TYPE_INFO[t][0]}</option>`).join('')}</select></div></div>
+      <label class="check"><input type="checkbox" name="watch" ${d.watch ? 'checked' : ''}> Alert when it stops answering (checked at every scan of this network; the alert shows on the probe device)</label></form>` : ''}`,
   { wide: true, foot: can('tech') ? `<button class="btn danger" id="nd-forget">Forget device</button><span class="grow"></span>
       ${d.mac ? `<button class="btn" data-action="wake" data-net="${d.id}" title="Power on with a Wake-on-LAN magic packet">⏻ Power on</button>` : ''}
       <button class="btn" data-action="close-modal">Close</button><button class="btn primary" form="nd-form">Save</button>` : '<button class="btn" data-action="close-modal">Close</button>' });
   $('#nd-form', m)?.addEventListener('submit', guard(async (e) => {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(e.target));
+    v.watch = !!e.target.elements.watch?.checked;
     await api('PUT', `/api/net-devices/${d.id}`, v);
     closeModal(); toast('Saved'); onSaved();
   }));
@@ -1264,10 +1366,22 @@ async function pagePolicies(view) {
     : `<div class="card"><h2>No policies yet</h2><p>Start with a baseline such as: firewall on, Defender real-time protection, SMBv1 off, screen lock after 15 minutes, and "Spooler stopped" on servers.</p></div>`}`;
 }
 
+/** Target pickers shared by policies, monitors and patch policies: device groups, and exceptions (devices it never applies to). */
+function targetExtrasHtml(t, groups, agents) {
+  return `<div class="field"><label>Device groups (ticked = only devices in one of these groups)</label><div class="row">${groups.map((g) => `<label class="check"><input type="checkbox" name="grp-${g.id}" ${t.groups?.includes(g.id) ? 'checked' : ''}> ${esc(g.name)}</label>`).join('') || '<span class="small muted">No groups yet (Devices → Groups)</span>'}</div></div>
+    <details ${t.exclude?.length ? 'open' : ''}><summary class="small">Exceptions: devices this never applies to${t.exclude?.length ? ` (${t.exclude.length})` : ''}</summary>
+      <div class="pickgrid">${agents.map((x) => `<label class="check small"><input type="checkbox" name="exc-${x.id}" ${t.exclude?.includes(x.id) ? 'checked' : ''}> ${esc(x.hostname)} <span class="muted">${esc(x.client_name || '')}</span></label>`).join('')}</div></details>`;
+}
+const readTargetExtras = (form, groups, agents) => ({
+  groups: groups.map((g) => g.id).filter((id) => form.elements.namedItem(`grp-${id}`)?.checked),
+  exclude: agents.map((a) => a.id).filter((id) => form.elements.namedItem(`exc-${id}`)?.checked),
+});
+
 async function pagePolicyEdit(view, id) {
   if (!can('admin')) { view.innerHTML = '<div class="card">Only admins can create or edit policies.</div>'; return; }
-  const [catalog, clients, agents, existing] = await Promise.all([api('GET', '/api/policy-rules'), api('GET', '/api/clients'), api('GET', '/api/agents'),
-    id === 'new' ? null : api('GET', `/api/policies/${id}`)]);
+  const [catalog, clients, agents, existing, gi] = await Promise.all([api('GET', '/api/policy-rules'), api('GET', '/api/clients'), api('GET', '/api/agents'),
+    id === 'new' ? null : api('GET', `/api/policies/${id}`), api('GET', '/api/groups')]);
+  const groups = gi.groups;
   const p = existing || { name: '', description: '', enabled: true, enforce: false, interval_hours: 24, target: { platform: 'any', clients: [], classes: [], agents: [] }, rules: [] };
   let rules = p.rules.map((r) => ({ type: r.type, params: { ...r.params } }));
   const byId = new Map(catalog.map((c) => [c.id, c]));
@@ -1298,6 +1412,7 @@ async function pagePolicyEdit(view, id) {
         <div class="form-grid"><div class="field"><label>Platform</label><select name="platform">${[['any', 'Windows and Linux'], ['windows', 'Windows only'], ['linux', 'Linux only']].map(([v, l]) => `<option value="${v}" ${p.target.platform === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
         <div class="field"><label>Device types (none ticked = all)</label><div class="row">${TARGET_CLASSES.map(([k, l]) => `<label class="check"><input type="checkbox" name="cls-${k}" ${p.target.classes?.includes(k) ? 'checked' : ''}> ${l}</label>`).join('')}</div></div>
         <div class="field"><label>Clients (none ticked = all)</label><div class="row">${clients.map((c) => `<label class="check"><input type="checkbox" name="cli-${c.id}" ${p.target.clients?.includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<span class="small muted">No clients</span>'}</div></div>
+        ${targetExtrasHtml(p.target, groups, agents)}
         <details ${p.target.agents?.length ? 'open' : ''}><summary class="small">Or pick specific devices (overrides the filters above)</summary>
           <div class="pickgrid">${agents.map((x) => `<label class="check small"><input type="checkbox" name="agt-${x.id}" ${p.target.agents?.includes(x.id) ? 'checked' : ''}> ${esc(x.hostname)} <span class="muted">${esc(x.client_name || '')}</span></label>`).join('')}</div></details>
         <div class="small muted" id="pe-count" style="margin-top:8px"></div></div>
@@ -1313,6 +1428,7 @@ async function pagePolicyEdit(view, id) {
     classes: TARGET_CLASSES.map(([k]) => k).filter((k) => f.elements.namedItem(`cls-${k}`).checked),
     clients: clients.map((c) => c.id).filter((cid) => f.elements.namedItem(`cli-${cid}`).checked),
     agents: agents.map((x) => x.id).filter((aid) => f.elements.namedItem(`agt-${aid}`)?.checked),
+    ...readTargetExtras(f, groups, agents),
   });
   const count = () => {
     const t = target();
@@ -1387,26 +1503,121 @@ async function updateChatBadge() {
 }
 setInterval(() => { if (state.user && can('tech')) updateChatBadge(); }, 15000);
 
+// ---------------- device groups (saved filters) ----------------
+async function pageGroups(view) {
+  const info = await api('GET', '/api/groups');
+  view.innerHTML = `<div class="page-head"><h1>Device groups</h1><div class="row">${can('tech') && allowed('policies') ? '<button class="btn primary" id="grp-new">+ New group</button>' : ''}<a class="btn" href="#/devices">Devices</a></div></div>
+    <p class="small muted">A group is a saved filter: devices that match its conditions belong to it, and new devices join by themselves. Use groups to filter the device list and as targets for scripts, schedules, monitors, configuration and patch policies (pilot groups, servers of one site, all "VIP" laptops…).</p>
+    <div class="card flush"><div class="table-wrap"><table><thead><tr><th>Group</th><th>Conditions</th><th class="right">Devices</th><th></th></tr></thead><tbody>
+    ${info.groups.map((g) => `<tr><td><strong>${esc(g.name)}</strong></td><td class="small">${esc(describeRules(g.rules, info))}</td><td class="right"><a href="#/devices" data-group-show="${g.id}">${g.count}</a></td>
+      <td class="right nowrap">${can('tech') && allowed('policies') ? `<button class="btn sm" data-grp-edit="${g.id}">Edit</button> <button class="btn sm danger" data-grp-del="${g.id}">Delete</button>` : ''}</td></tr>`).join('')
+      || '<tr><td colspan="4" class="empty">No groups yet</td></tr>'}</tbody></table></div></div>`;
+  $$('[data-group-show]').forEach((a) => a.addEventListener('click', () => { state.devFilter.group = a.dataset.groupShow; }));
+  $('#grp-new')?.addEventListener('click', guard(() => editGroupModal(null, info)));
+  $$('[data-grp-edit]').forEach((b) => b.addEventListener('click', guard(() => editGroupModal(info.groups.find((g) => g.id === Number(b.dataset.grpEdit)), info))));
+  $$('[data-grp-del]').forEach((b) => b.addEventListener('click', guard(async () => {
+    if (!await confirmDialog('Delete this group? Monitors and policies that target it stop matching its devices.', { okLabel: 'Delete', danger: true })) return;
+    await api('DELETE', `/api/groups/${b.dataset.grpDel}`); router();
+  })));
+}
+const describeRules = (r, info) => (r?.conditions || []).map((c) => `${info.fields[c.field] || c.field}${c.field === 'custom' ? ` "${c.key}"` : ''} ${info.ops[c.op] || c.op}${c.op === 'missing' ? '' : ` "${c.value}"`}`).join(r?.match === 'any' ? ' or ' : ' and ');
+async function editGroupModal(g, info) {
+  const conds = g ? g.rules.conditions.map((c) => ({ ...c })) : [{ field: 'tag', op: 'is', value: '', key: '' }];
+  let match = g?.rules.match || 'all';
+  const m = openModal(g ? `Edit group ${g.name}` : 'New device group', `<div class="field"><label>Name</label><input id="grp-name" value="${esc(g?.name || '')}"></div>
+    <div class="field"><label>Devices that match <select id="grp-match" style="width:auto"><option value="all">all</option><option value="any">any</option></select> of these conditions</label><div id="grp-conds"></div>
+      <button class="btn sm" id="grp-add" type="button">+ Condition</button></div>
+    <div class="small muted" id="grp-preview">…</div><div class="error-text" id="grp-err"></div>`,
+  { wide: true, foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" id="grp-save">Save</button>' });
+  $('#grp-match', m).value = match;
+  const preview = async () => {
+    try { const r = await api('POST', '/api/groups/preview', { rules: { match, conditions: conds } }); $('#grp-preview', m).innerHTML = `<strong>${r.count}</strong> device(s) match now: ${r.devices.slice(0, 12).map((d) => esc(d.hostname)).join(', ')}${r.count > 12 ? '…' : ''}`; }
+    catch (e) { $('#grp-preview', m).textContent = e.message; }
+  };
+  let pt = null;
+  const draw = () => {
+    $('#grp-conds', m).innerHTML = conds.map((c, i) => `<div class="row" style="margin-bottom:6px;flex-wrap:nowrap">
+      <select data-ci="${i}" data-k="field" style="width:auto">${Object.entries(info.fields).map(([k, l]) => `<option value="${k}" ${c.field === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+      ${c.field === 'custom' ? `<select data-ci="${i}" data-k="key" style="width:auto">${info.custom_fields.map((f) => `<option value="${esc(f.key)}" ${c.key === f.key ? 'selected' : ''}>${esc(f.label)}</option>`).join('') || '<option value="">(no custom fields)</option>'}</select>` : ''}
+      <select data-ci="${i}" data-k="op" style="width:auto">${Object.entries(info.ops).map(([k, l]) => `<option value="${k}" ${c.op === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+      ${c.op === 'missing' ? '' : `<input data-ci="${i}" data-k="value" value="${esc(c.value)}" placeholder="${esc({ platform: 'windows, linux, macos, android, pfsense, busybox', class: 'desktop, laptop, server, vm…', online: 'yes or no', client: 'client name', tag: 'tag' }[c.field] || 'value')}">`}
+      <button class="btn sm" type="button" data-cdel="${i}">×</button></div>`).join('');
+  };
+  m.addEventListener('input', (e) => {
+    const t = e.target.closest('[data-ci]');
+    if (t) { conds[Number(t.dataset.ci)][t.dataset.k] = t.value; if (t.tagName === 'SELECT') draw(); }
+    if (e.target.id === 'grp-match') match = e.target.value;
+    clearTimeout(pt); pt = setTimeout(preview, 300);
+  });
+  m.addEventListener('change', (e) => { if (e.target.id === 'grp-match') { match = e.target.value; preview(); } });
+  m.addEventListener('click', guard(async (e) => {
+    if (e.target.id === 'grp-add') { conds.push({ field: 'tag', op: 'is', value: '', key: info.custom_fields[0]?.key || '' }); draw(); }
+    const d = e.target.closest('[data-cdel]'); if (d) { conds.splice(Number(d.dataset.cdel), 1); draw(); preview(); }
+    if (e.target.id === 'grp-save') {
+      try {
+        const body = { name: $('#grp-name', m).value, rules: { match, conditions: conds } };
+        await (g ? api('PUT', `/api/groups/${g.id}`, body) : api('POST', '/api/groups', body));
+        closeModal(); toast('Group saved'); router();
+      } catch (err) { $('#grp-err', m).textContent = err.message; }
+    }
+  }));
+  draw(); preview();
+}
+
+// ---------------- API reference ----------------
+async function pageApiReference(view) {
+  const routes = await api('GET', '/api/reference');
+  view.innerHTML = `<div class="page-head"><h1>API reference</h1></div>
+    <div class="card"><p class="small">Everything the console does goes through this REST API. Authenticate with a personal key (user menu → API keys):
+      <code>Authorization: Bearer hpk_…</code>. A key acts as its owner, capped at the role chosen for it, and sees only the clients its owner may see.
+      Bodies are JSON; errors come back as <code>{"error": "…"}</code> with a 4xx/5xx status. CSV exports: <code>/api/export/devices|software|alerts|jobs|patches</code>.
+      Webhooks: alert notifications are POSTed as <code>{"text": "…", "alert": {id, agent_id, hostname, type, severity, message, state}}</code> (state open, resolved or escalated).</p>
+      <pre class="out">curl -H "Authorization: Bearer hpk_…" ${esc(location.origin)}/api/agents
+curl -H "Authorization: Bearer hpk_…" -H "Content-Type: application/json" -d '{"agent_ids":["…"],"script_id":12}' ${esc(location.origin)}/api/jobs</pre></div>
+    <div class="card flush"><div class="table-wrap"><table><thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>
+    ${routes.map((r) => `<tr><td><span class="badge ${{ GET: 'ok', POST: 'info', PUT: 'warn', DELETE: 'bad' }[r.method] || ''}">${r.method}</span></td><td class="mono small">${esc(r.path)}</td></tr>`).join('')}</tbody></table></div></div>`;
+}
+
+// ---------------- fleet hygiene: stale, duplicate, outdated ----------------
+async function pageDeviceHealth(view) {
+  const h = await api('GET', '/api/devices/health?stale_days=30');
+  const row = (d, extra = '') => `<tr class="clickable" data-href="#/devices/${d.id}"><td><strong>${esc(d.hostname)}</strong>${d.client_name ? `<div class="small muted">${esc(d.client_name)}</div>` : ''}</td>
+    <td class="small">${d.last_seen ? fmtAgo(d.last_seen) : 'never'}</td><td class="small">${extra}</td>
+    <td class="right" data-stop>${can('admin') ? `<button class="btn sm danger" data-action="delete-agent-here" data-id="${d.id}" data-name="${esc(d.hostname)}">Remove record</button>` : ''}</td></tr>`;
+  const section = (title, hint, rows, empty) => `<div class="card flush" style="margin-bottom:14px"><h2 style="padding:12px 14px 0">${title}</h2><p class="small muted" style="padding:0 14px">${hint}</p>
+    <div class="table-wrap"><table><thead><tr><th>Device</th><th>Last seen</th><th>Detail</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="4" class="empty">${empty}</td></tr>`}</tbody></table></div></div>`;
+  view.innerHTML = `<div class="page-head"><h1>Device health</h1><a class="btn" href="#/devices">Devices</a></div>
+    ${section(`Possible duplicates (${h.duplicates.length})`, 'Records that share a serial number, network adapter (MAC) or name within one client: usually a reinstalled agent or a re-imaged machine. Keep the newest (top) and remove the old record.',
+      h.duplicates.map((g) => `<tr><td colspan="4" class="small" style="background:var(--panel-2)"><strong>${esc(g.why)}</strong></td></tr>${g.devices.map((d, i) => row(d, i === 0 ? badge('newest', 'ok') : `enrolled ${d.enrolled_at ? fmtDate(d.enrolled_at) : '?'}`)).join('')}`).join(''), 'No duplicates found')}
+    ${section(`Not seen for ${h.stale_days}+ days (${h.stale.length})`, 'Retired, lost or switched-off machines. Uninstall or remove them so they stop counting in reports.', h.stale.map((d) => row(d, esc(PLATFORM_NAME[d.platform] || d.platform))).join(''), 'Every device checked in recently')}
+    ${section(`Agent not up to date (${h.outdated.length})`, 'Online in the last week but still on an older agent. Agents update themselves when idle; "Update HostPilot agent now" on the Devices page forces it.', h.outdated.map((d) => row(d, `<span class="mono">${esc(d.agent_version)}</span>`)).join(''), 'All agents current')}
+    ${section(`No inventory yet (${h.no_inventory.length})`, 'Enrolled but never sent a software inventory.', h.no_inventory.map((d) => row(d)).join(''), 'None')}`;
+}
+
 // ---------------- devices ----------------
 async function pageDevices(view) {
-  const clients = await api('GET', '/api/clients');
+  const [clients, groupsInfo] = await Promise.all([api('GET', '/api/clients'), api('GET', '/api/groups')]);
   const f = state.devFilter;
   const cols = deviceColumns();
   view.innerHTML = `
     <div class="page-head"><h1>Devices</h1>
       <div class="row">
         ${can('tech') ? `<select id="bulk-sel" style="width:auto" disabled><option value="">More actions…</option>
+          <option value="tags">Edit tags / site…</option>
           <option value="scan">Scan for OS updates</option><option value="patch">Install all OS updates</option>
           <option value="patch-reboot">Install all OS updates + reboot if required</option><option value="software">Install software…</option>
           <option value="agent-update">Update HostPilot agent now</option></select>
-          <button class="btn primary" data-action="run-selected" id="run-sel" disabled>Run script on selected</button>` : ''}
+          ${allowed('scripts') ? '<button class="btn primary" data-action="run-selected" id="run-sel" disabled>Run script on selected</button>' : ''}` : ''}
+        <a class="btn" href="#/groups">Groups</a><a class="btn" href="#/devices-health">Health</a>
+        <a class="btn" href="/api/export/devices" title="Every device you can see, with all inventory fields, as a spreadsheet (CSV)">Export CSV</a>
         <a class="btn" href="#/clients">+ Add devices</a></div></div>
     <div class="toolbar">
-      <input type="search" id="dev-q" placeholder="Search any field: name, IP, user, serial, model, online…" value="${esc(f.q)}">
+      <input type="search" id="dev-q" placeholder="Search any field: name, IP, user, serial, model, #tag, online…" value="${esc(f.q)}">
       <select id="dev-client"><option value="">All clients</option>${clients.map((c) => `<option value="${c.id}" ${String(f.client) === String(c.id) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+      <select id="dev-group"><option value="">All devices</option>${groupsInfo.groups.map((g) => `<option value="${g.id}" ${String(f.group) === String(g.id) ? 'selected' : ''}>▸ ${esc(g.name)} (${g.count})</option>`).join('')}</select>
       <select id="dev-status"><option value="">Any status</option><option value="online">Online</option><option value="offline">Offline</option><option value="alerts">With alerts</option><option value="maintenance">Maintenance</option></select>
       <select id="dev-platform"><option value="">All platforms</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="macos">macOS</option><option value="android">Android</option><option value="pfsense">pfSense / OPNsense</option><option value="busybox">BusyBox / OpenWrt</option></select>
-      <select id="dev-class"><option value="">All device types</option><option value="desktop">Desktops</option><option value="laptop">Laptops</option><option value="server">Servers</option><option value="vm">Virtual machines</option></select>
+      <select id="dev-class"><option value="">All device types</option>${Object.entries(CLASS_INFO).map(([k, [l]]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select>
       <span class="muted small" id="dev-count"></span><span class="grow"></span>
       <button class="btn sm" data-action="dev-columns" title="Show, hide and reorder columns">☷ Columns</button>
     </div>
@@ -1416,10 +1627,12 @@ async function pageDevices(view) {
   $('#dev-status').value = f.status;
   $('#dev-platform').value = f.platform;
   $('#dev-class').value = f.cls || '';
-  let agents = [];
+  let agents = [], groupIds = null;
+  const loadGroup = async () => { groupIds = f.group ? new Set((await api('GET', `/api/groups/${f.group}/devices`)).map((d) => d.id)) : null; };
   const filtered = () => {
     const q = f.q.toLowerCase();
     return agents.filter((a) => {
+      if (groupIds && !groupIds.has(a.id)) return false;
       if (f.client && String(a.client_id) !== String(f.client)) return false;
       if (f.platform && a.platform !== f.platform) return false;
       if (f.cls && a.device_class !== f.cls) return false;
@@ -1455,9 +1668,10 @@ async function pageDevices(view) {
     const vis = filtered();
     $('#dev-all').checked = vis.length > 0 && vis.every((a) => state.selected.has(a.id));
   };
-  const load = async () => { agents = await api('GET', '/api/agents'); drawRows(); };
+  const load = async () => { [agents] = await Promise.all([api('GET', '/api/agents'), loadGroup()]); drawRows(); };
   $('#dev-q').addEventListener('input', (e) => { f.q = e.target.value; drawRows(); });
   $('#dev-client').addEventListener('change', (e) => { f.client = e.target.value; drawRows(); });
+  $('#dev-group').addEventListener('change', guard(async (e) => { f.group = e.target.value; await loadGroup(); drawRows(); }));
   $('#dev-status').addEventListener('change', (e) => { f.status = e.target.value; drawRows(); });
   $('#dev-platform').addEventListener('change', (e) => { f.platform = e.target.value; drawRows(); });
   $('#dev-class').addEventListener('change', (e) => { f.cls = e.target.value; drawRows(); });
@@ -1476,6 +1690,15 @@ async function pageDevices(view) {
     const ids = [...state.selected];
     if (!op || !ids.length) return;
     if (op === 'software') { await bulkSoftwareModal(ids); return; }
+    if (op === 'tags') {
+      const r = await formModal(`Tags and site for ${ids.length} device(s)`, `
+        <div class="field"><label>Add tags (comma separated)</label><input name="add"></div>
+        <div class="field"><label>Remove tags</label><input name="remove"></div>
+        <div class="field"><label class="check"><input type="checkbox" name="set_site"> Set the site to</label><input name="site" placeholder="empty = no site"></div>`,
+      { okLabel: 'Apply', submit: (d) => api('POST', '/api/agents/bulk-edit', { agent_ids: ids, add_tags: d.add, remove_tags: d.remove, ...(d.set_site ? { site: d.site } : {}) }) });
+      if (r) { toast(`Updated ${r.updated} device(s)`); await load(); }
+      return;
+    }
     if (op === 'agent-update') {
       if (!await confirmDialog(`Update the HostPilot agent on ${ids.length} device(s)? Each agent downloads the latest version and restarts (running jobs are abandoned).`, { okLabel: 'Update' })) return;
       const r = await api('POST', '/api/agents/update-agent', { agent_ids: ids });
@@ -1505,15 +1728,15 @@ async function pageDevice(view, id, tab = 'overview') {
     ['alerts', 'Alerts'], ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']] : [['overview', 'Overview'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
     ['updates', 'Updates'], ['software', 'Software'], ['users', 'Users'], ['hardware', 'Hardware'], ['firewall', 'Firewall'], ['compliance', 'Compliance'],
     ...(win || a.platform === 'linux' ? [['chat', 'Chat']] : []), ...(win ? [['screenshots', 'Screenshots']] : []), ['history', 'History'], ['jobs', 'Script history'], ['alerts', 'Alerts'],
-    ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']];
+    ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']].filter(([k]) => k !== 'files' || allowed('files'));
   if (!tabs.some(([k]) => k === tab)) tab = 'overview';
   const term = (shell, label) => `<a class="btn" href="/terminal.html#${encodeURIComponent(a.id)}${shell ? `/${shell}` : ''}" target="_blank" rel="noopener" title="Opens a background session as SYSTEM/root; the signed-in user sees nothing">${label}</a>`;
   view.innerHTML = `
     <div class="page-head"><div>
       <h1>${statusDot(a)}${esc(a.hostname)} <span class="obj-id">${esc(a.id)}</span></h1>
       <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}</div></div>
-      <div class="row">${can('tech') && win ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener">Remote control</a>${term('powershell', 'PowerShell')}${term('cmd', 'Command Prompt')}` : ''}
-      ${can('tech') && !win && !isAppliance(a) ? `<a class="btn primary" href="/terminal.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener">Terminal</a>` : ''}
+      <div class="row">${can('tech') && win && allowed('remote') ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener">Remote control</a>${allowed('terminal') ? term('powershell', 'PowerShell') + term('cmd', 'Command Prompt') : ''}` : ''}
+      ${can('tech') && !win && !isAppliance(a) && allowed('terminal') ? `<a class="btn primary" href="/terminal.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener">Terminal</a>` : ''}
       ${can('tech') && isAppliance(a) ? `<a class="btn primary" href="#/devices/${a.id}/terminal">Run command</a>` : ''}
       ${can('tech') ? `<button class="btn${a.online ? '' : ' primary'}" data-action="wake" data-id="${a.id}" title="Power on with Wake-on-LAN: a magic packet sent from another HostPilot device on the same network">⏻ Power on</button>` : ''}
       ${can('tech') ? `<button class="btn" data-action="reboot" data-id="${a.id}" ${a.online ? '' : 'disabled'} title="${a.online ? 'Restart this device now or after a warning' : 'The device is offline'}">↻ Reboot</button>` : ''}
@@ -1686,6 +1909,11 @@ async function devOverview(el, a) {
       ${kv('Manufacturer', esc(a.manufacturer))}${kv('Model', esc(a.model))}${kv('Serial', `<span class="mono">${esc(a.serial)}</span>`)}
       ${kv('CPU', esc(a.cpu_model) + (a.cpu_cores ? ` <span class="muted">(${a.cpu_cores} threads)</span>` : ''))}${kv('Memory', a.ram_total ? fmtBytes(a.ram_total) : '')}
       ${kv('Logged-in user', esc(a.logged_user))}
+      ${a.load_avg ? kv('Load average', `<span class="mono">${esc(a.load_avg)}</span> <span class="small muted">(1 / 5 / 15 min${a.cpu_cores ? `, ${a.cpu_cores} cores` : ''})</span>`) : ''}
+      ${a.site || a.tags?.length ? kv('Site & tags', `${a.site ? esc(a.site) : ''}${a.tags?.length ? ` ${a.tags.map((t) => `<span class="badge muted">${esc(t)}</span>`).join(' ')}` : ''}`) : ''}
+      ${Object.entries(a.custom || {}).map(([k, v]) => kv(esc(k.replace(/_/g, ' ')), esc(v))).join('')}
+      ${a.unexpected_boot && Date.now() - a.unexpected_boot < 7 * 86400000 ? kv('Unexpected restart', `<span style="color:var(--warn)">${fmtDate(a.unexpected_boot)}</span> <span class="small muted">(not started by HostPilot)</span>`) : ''}
+      ${a.parent_id ? kv('Depends on', `<a href="#/devices/${a.parent_id}">${esc(a.parent_name || 'parent device')}</a>`) : ''}
     </dl></div>
     <div class="card"><h3>Network & agent</h3><dl class="kv">
       ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}
@@ -2217,7 +2445,10 @@ async function devUpdates(el, a) {
           <td>${esc(u.title)}${u.kb ? ` <span class="small muted mono">${esc(u.kb)}</span>` : ''}</td>
           <td>${u.severity ? badge(u.severity, sec(u) ? 'bad' : 'info') : (sec(u) ? badge('security', 'bad') : '')}</td><td class="small">${esc(u.category)}</td>
           <td class="nowrap">${appr.has(u.uid) ? approvalBadge(appr.get(u.uid).status, appr.get(u.uid).by) : ''}</td></tr>`).join('')
-          || `<tr><td colspan="5" class="empty">${d.checked_at ? 'Up to date 🎉' : 'Click "Scan now" to check for updates.'}</td></tr>`}</tbody></table></div></div>`;
+          || `<tr><td colspan="5" class="empty">${d.checked_at ? 'Up to date 🎉' : 'Click "Scan now" to check for updates.'}</td></tr>`}</tbody></table></div></div>
+      ${['windows', 'linux'].includes(a.platform) ? `<div class="card flush" style="margin-top:16px"><div class="row" style="justify-content:space-between;padding:12px 14px 0"><h2 style="margin:0">Installed update history</h2>
+        <div class="row">${a.platform === 'windows' && can('tech') ? '<button class="btn sm" data-u="rollback" title="Uninstall a Windows update by its KB number">Uninstall an update…</button>' : ''}<button class="btn sm" data-u="history">Load history</button></div></div>
+        <div class="table-wrap" id="u-hist"><div class="small muted" style="padding:8px 14px 14px">What was installed or removed, and when (${a.platform === 'windows' ? 'Windows Update history and installed hotfixes' : 'package manager log'}).</div></div></div>` : ''}`;
     $('#u-override', el)?.addEventListener('change', guard(async (e) => {
       await api('PUT', `/api/agents/${a.id}`, { patch_override: e.target.value || null });
       toast('Patch override saved'); await draw();
@@ -2238,6 +2469,23 @@ async function devUpdates(el, a) {
       const r = await api('POST', '/api/patch/approvals', { keys, status: op === 'approve' ? 'approved' : 'denied' });
       toast(`${r.changed} update(s) ${op === 'approve' ? 'approved' : 'denied'} for every device`);
       sel.clear(); await draw(); return;
+    }
+    if (op === 'history') {
+      $('#u-hist').innerHTML = '<div class="small muted" style="padding:8px 14px 14px">Reading the history on the device…</div>';
+      const j = await deviceTask(a.id, 'updates.history', {});
+      const rows = parseTsv(j.stdout, 'H').sort((x, y) => String(y[0]).localeCompare(String(x[0])));
+      $('#u-hist').innerHTML = `<table><thead><tr><th>Date</th><th>Update</th><th>Result</th><th></th></tr></thead><tbody>${rows.map(([dt, kb, res, title]) => `<tr><td class="small nowrap">${dt ? fmtDate(Date.parse(dt)) : '—'}</td>
+        <td>${esc(title)}${kb ? ` <span class="mono small muted">${esc(kb)}</span>` : ''}</td><td>${badge(res, res === 'failed' ? 'bad' : res === 'uninstalled' ? 'warn' : 'ok')}</td>
+        <td class="right">${a.platform === 'windows' && kb && res === 'installed' && can('tech') ? `<button class="btn sm" data-u="rollback" data-kb="${esc(kb)}">Uninstall</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">No history found</td></tr>'}</tbody></table>`;
+      return;
+    }
+    if (op === 'rollback') {
+      const r = await formModal(`Uninstall an update on ${a.hostname}`, `<div class="field"><label>Update (KB number)</label><input name="kb" value="${esc(b.dataset.kb || '')}" placeholder="KB5034441" required></div>
+        <label class="check"><input type="checkbox" name="reboot"> Restart afterwards if needed (in 60 seconds)</label>
+        <p class="small muted">Uses Windows' own uninstall (wusa). Servicing-stack and some cumulative updates can't be removed; the result says so. To keep it from coming back, deny it under Patch manager → Approvals.</p>`,
+      { okLabel: 'Uninstall', danger: true, submit: (d) => deviceTask(a.id, 'updates.uninstall', { kb: d.kb, reboot: d.reboot }, { wait: false }) });
+      if (r) toast('Uninstall started. The result is in Script history.');
+      return;
     }
     if (op === 'approved-now') {
       if (!await confirmDialog(`Install the approved updates on ${a.hostname} now, using its patch policy's reboot setting?`, { okLabel: 'Install' })) return;
@@ -2584,9 +2832,10 @@ function alertsTable(alerts, { showHost = true } = {}) {
     <thead><tr><th>Severity</th>${showHost ? '<th>Device</th><th>Client</th>' : ''}<th>Type</th><th>Message</th><th>Status</th><th>Raised</th><th></th></tr></thead>
     <tbody>${alerts.map((al) => `<tr><td>${badge(al.severity)}</td>
       ${showHost ? `<td><a href="#/devices/${al.agent_id}">${esc(al.hostname)}</a></td><td class="small">${esc(al.client_name || '—')}</td>` : ''}
-      <td>${esc(al.type)}</td><td>${esc(al.message)}</td><td>${badge(al.status)}</td>
-      <td class="small nowrap" title="${fmtDate(al.created_at)}">${fmtAgo(al.created_at)}${al.resolved_at ? `<div class="muted">resolved ${fmtAgo(al.resolved_at)}</div>` : ''}</td>
-      <td class="right nowrap">${can('tech') && al.status === 'open' ? `<button class="btn sm" data-action="alert" data-op="ack" data-id="${al.id}">Ack</button> ` : ''}${can('tech') && al.status !== 'resolved' ? `<button class="btn sm" data-action="alert" data-op="resolve" data-id="${al.id}">Resolve</button>` : ''}${can('tech') ? ` <button class="btn sm" data-action="alert-ticket" data-id="${al.id}" title="Open a ticket for this alert (or go to its ticket)">🎫 Ticket</button>` : ''}</td></tr>`).join('')
+      <td>${esc(al.type)}</td><td>${esc(al.message)}</td>
+      <td>${badge(al.status)}${al.assigned_to ? `<div class="small">→ ${esc(al.assigned_to)}</div>` : ''}${al.snooze_until > Date.now() ? `<div class="small muted">snoozed until ${fmtDate(al.snooze_until)}</div>` : ''}${al.escalated_at ? `<div class="small" style="color:var(--bad)">escalated</div>` : ''}</td>
+      <td class="small nowrap" title="${fmtDate(al.created_at)}">${fmtAgo(al.created_at)}${al.ack_by ? `<div class="muted">ack ${esc(al.ack_by)}</div>` : ''}${al.resolved_at ? `<div class="muted">resolved ${fmtAgo(al.resolved_at)}${al.resolved_by && al.resolved_by !== 'auto' ? ` by ${esc(al.resolved_by)}` : ''}</div>` : ''}</td>
+      <td class="right nowrap">${can('tech') && al.status === 'open' ? `<button class="btn sm" data-action="alert" data-op="ack" data-id="${al.id}">Ack</button> ` : ''}${can('tech') && al.status !== 'resolved' ? `<button class="btn sm" data-action="alert" data-op="resolve" data-id="${al.id}">Resolve</button> <button class="btn sm" data-action="alert-more" data-id="${al.id}" title="Assign or snooze">⋯</button>` : ''}${can('tech') ? ` <button class="btn sm" data-action="alert-ticket" data-id="${al.id}" title="Open a ticket for this alert (or go to its ticket)">🎫 Ticket</button>` : ''}</td></tr>`).join('')
       || `<tr><td colspan="8" class="empty">No alerts</td></tr>`}</tbody></table></div></div>`;
 }
 
@@ -2596,12 +2845,20 @@ async function devAlerts(el, a) {
 
 async function devSettings(el, a) {
   if (!can('tech')) { el.innerHTML = '<div class="card">Read-only access.</div>'; return; }
-  const clients = await api('GET', '/api/clients');
+  const [clients, allAgents, groupsInfo] = await Promise.all([api('GET', '/api/clients'), api('GET', '/api/agents'), api('GET', '/api/groups')]);
+  const defs = groupsInfo.custom_fields || [];
+  const untilTxt = a.maintenance && a.maintenance_until ? ` (ends ${fmtDate(a.maintenance_until)})` : a.maintenance ? ' (until turned off)' : '';
   el.innerHTML = `<div class="grid cols-2">
     <form class="card" id="dev-form"><h2>Device settings</h2>
-      <div class="field"><label>Client</label><select name="client_id"><option value="">— none —</option>${clients.map((c) => `<option value="${c.id}" ${c.id === a.client_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
-      <div class="field"><label>Notes</label><textarea name="notes" rows="5">${esc(a.notes)}</textarea></div>
-      <div class="field"><label class="check"><input type="checkbox" name="maintenance" ${a.maintenance ? 'checked' : ''}> Maintenance mode (suppress alerts)</label></div>
+      <div class="form-grid"><div class="field"><label>Client</label><select name="client_id"><option value="">— none —</option>${clients.map((c) => `<option value="${c.id}" ${c.id === a.client_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>Site / location</label><input name="site" value="${esc(a.site || '')}" placeholder="e.g. Head office" list="site-list"><datalist id="site-list"></datalist></div></div>
+      <div class="field"><label>Tags (comma separated)</label><input name="tags" value="${esc((a.tags || []).join(', '))}" placeholder="e.g. finance, VIP, kiosk"></div>
+      ${defs.map((f) => `<div class="field"><label>${esc(f.label)}</label><input name="cf_${esc(f.key)}" value="${esc(a.custom?.[f.key] || '')}"></div>`).join('')}
+      <div class="field"><label>Depends on</label><select name="parent_id"><option value="">— nothing —</option>${allAgents.filter((x) => x.id !== a.id).map((x) => `<option value="${x.id}" ${x.id === a.parent_id ? 'selected' : ''}>${esc(x.hostname)}${x.client_name ? ` (${esc(x.client_name)})` : ''}</option>`).join('')}</select>
+        <div class="small muted">The router, firewall or host it reaches the internet through. While that device is offline, this one doesn't raise its own offline alert.</div></div>
+      <div class="field"><label>Notes</label><textarea name="notes" rows="4">${esc(a.notes)}</textarea></div>
+      <div class="field"><label class="check"><input type="checkbox" name="maintenance" ${a.maintenance ? 'checked' : ''}> Maintenance mode (no alerts)${esc(untilTxt)}</label>
+        <select name="maintenance_minutes" style="width:auto;margin-top:6px"><option value="0">until I turn it off</option>${[[60, '1 hour'], [240, '4 hours'], [480, '8 hours'], [1440, '1 day'], [4320, '3 days'], [10080, '1 week']].map(([m, l]) => `<option value="${m}">for ${l}</option>`).join('')}</select></div>
       ${a.platform === 'android' ? '' : `<div class="field"><label>Extra services to monitor on this device</label><input type="text" name="watch_services" value="${esc(a.watch_services || '')}" placeholder="${a.platform === 'windows' ? 'e.g. MSSQLSERVER, W3SVC' : a.platform === 'pfsense' ? 'e.g. unbound, dpinger, openvpn, sshd' : a.platform === 'busybox' ? 'e.g. dnsmasq, dropbear, uhttpd' : 'e.g. nginx, postgresql'}">
         <div class="small muted">Comma separated service names. You get an alert when one stops. Services for all devices are set in Settings.</div></div>`}
       <button class="btn primary">Save</button></form>
@@ -2618,10 +2875,13 @@ async function devSettings(el, a) {
   $('#dev-form').addEventListener('submit', guard(async (e) => {
     e.preventDefault();
     const f = new FormData(e.target);
-    await api('PUT', `/api/agents/${a.id}`, { client_id: f.get('client_id') || null, notes: f.get('notes'), maintenance: f.get('maintenance') === 'on', watch_services: f.get('watch_services') });
+    await api('PUT', `/api/agents/${a.id}`, { client_id: f.get('client_id') || null, notes: f.get('notes'), maintenance: f.get('maintenance') === 'on', watch_services: f.get('watch_services') ?? undefined,
+      maintenance_minutes: Number(f.get('maintenance_minutes')) || 0, site: f.get('site'), tags: f.get('tags'), parent_id: f.get('parent_id') || null,
+      custom: Object.fromEntries(defs.map((d) => [d.key, f.get(`cf_${d.key}`) || ''])) });
     toast('Device saved');
     router();
   }));
+  api('GET', '/api/tags').then((t) => { const dl = $('#site-list'); if (dl) dl.innerHTML = t.sites.map((s) => `<option value="${esc(s.site)}">`).join(''); }).catch(() => {});
 }
 
 // ---------------- run-script modal ----------------
@@ -2636,20 +2896,31 @@ async function openRunModal(agentIds, scriptId = null) {
     <div data-pane="library">
       <div class="field"><label>Script</label><select id="rm-script">${scripts.filter((s) => compatible(s.shell)).map((s) => `<option value="${s.id}">[${esc(s.category)}] ${esc(s.name)} (${s.shell})</option>`).join('') || '<option value="">No compatible scripts</option>'}</select></div>
       <div class="small muted" id="rm-desc"></div>
+      <div id="rm-params"></div>
       <pre class="out" id="rm-preview" style="max-height:220px;margin-top:8px"></pre>
     </div>
     <div data-pane="adhoc" class="hidden">
       <div class="field"><label>Shell</label><select id="rm-shell">${shellOpts.map((s) => `<option>${s}</option>`).join('')}</select></div>
       <div class="field"><label>Command</label><textarea id="rm-body" class="code" style="min-height:160px" spellcheck="false"></textarea></div>
+      <div class="small muted">Use <code>{{vault:Entry name}}</code> for a password from the client's password vault: it's filled in on the device and masked in the output.</div>
     </div>
-    <div class="field" style="margin-top:12px"><label>Timeout (seconds, blank = script default)</label><input id="rm-timeout" type="number" min="5" max="86400"></div>
+    <div class="form-grid" style="margin-top:12px"><div class="field"><label>Timeout (seconds, blank = script default)</label><input id="rm-timeout" type="number" min="5" max="86400"></div>
+      <div class="field"><label>If it fails, try again</label><select id="rm-retries"><option value="0">no</option><option value="1">once</option><option value="2">twice</option><option value="3">3 times</option></select></div></div>
+    <div class="small muted">Target: ${targets.length} device(s)${targets.length <= 8 ? `: ${targets.map((t) => esc(t.hostname)).join(', ')}` : ''}. Offline devices run it when they reconnect (queued up to 7 days).</div>
+    <div class="small" id="rm-approval" style="color:var(--warn)"></div>
     ${platforms.size > 1 ? '<div class="small muted">Mixed Windows/Linux selection: devices that cannot run the chosen shell are skipped.</div>' : ''}
   `, { wide: true, foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" id="rm-go">Run now</button>' });
   let mode = 'library';
+  const limit = state.user.role === 'admin' ? 0 : (await api('GET', '/api/me')).approval_devices || 0;
   const preview = () => {
     const s = scripts.find((x) => String(x.id) === $('#rm-script', m).value);
-    $('#rm-desc', m).textContent = s ? `${s.description || ''} · timeout ${s.timeout}s` : '';
+    $('#rm-desc', m).textContent = s ? `${s.description || ''} · timeout ${s.timeout}s${s.min_role === 'admin' ? ' · admins only' : ''}` : '';
     $('#rm-preview', m).textContent = s ? s.body : '';
+    $('#rm-params', m).innerHTML = (s?.params || []).length ? `<div class="form-grid" style="margin-top:8px">${s.params.map((p) => `<div class="field"><label>${esc(p.label || p.name)}${p.required ? ' *' : ''}</label>
+      <input data-param="${esc(p.name)}" type="${p.secret ? 'password' : 'text'}" value="${esc(p.secret ? '' : p.default || '')}" placeholder="${esc(p.secret && p.default ? '(default set)' : '')}" autocomplete="off"></div>`).join('')}</div>` : '';
+    const needs = state.user.role !== 'admin' && ((mode === 'library' && s?.needs_approval) || (limit && targets.length > limit));
+    $('#rm-approval', m).textContent = needs ? 'This needs an admin\'s approval: it waits under Job history → Waiting for approval, and runs once approved.' : '';
+    $('#rm-go', m).textContent = needs ? 'Request approval' : 'Run now';
   };
   if (scriptId != null && $(`#rm-script option[value="${Number(scriptId)}"]`, m)) $('#rm-script', m).value = String(scriptId);
   preview();
@@ -2662,14 +2933,18 @@ async function openRunModal(agentIds, scriptId = null) {
   }));
   $('#rm-go', m).addEventListener('click', guard(async () => {
     const timeout = Number($('#rm-timeout', m).value) || undefined;
+    const retries = Number($('#rm-retries', m).value) || 0;
+    const params = Object.fromEntries($$('[data-param]', m).filter((i) => i.value !== '').map((i) => [i.dataset.param, i.value]));
     const body = mode === 'library'
-      ? { agent_ids: agentIds, script_id: Number($('#rm-script', m).value), timeout }
-      : { agent_ids: agentIds, shell: $('#rm-shell', m).value, body: $('#rm-body', m).value, timeout };
+      ? { agent_ids: agentIds, script_id: Number($('#rm-script', m).value), timeout, retries, params }
+      : { agent_ids: agentIds, shell: $('#rm-shell', m).value, body: $('#rm-body', m).value, timeout, retries };
     const r = await api('POST', '/api/jobs', body);
     closeModal();
+    if (r.status === 'pending_approval') { toast(`Sent for approval (${r.created} device(s)). It runs once an admin approves it.`); location.hash = '#/jobs'; return; }
     toast(`Queued on ${r.created} device(s)${r.skipped.length ? `, skipped ${r.skipped.length} (incompatible)` : ''}`);
     if (r.created) location.hash = `#/jobs/batch/${r.batch_id}`;
   }));
+  $$('[data-mode]', m).forEach((t) => t.addEventListener('click', preview));
 }
 
 async function openJobModal(id) {
@@ -2849,8 +3124,9 @@ async function pageScripts(view) {
 
 async function pageScriptEdit(view, id) {
   const isNew = id === 'new';
-  const s = isNew ? { name: '', category: 'General', shell: 'powershell', timeout: 300, description: '', body: '' } : await api('GET', `/api/scripts/${id}`);
-  const ro = !can('tech');
+  const s = isNew ? { name: '', category: 'General', shell: 'powershell', timeout: 300, description: '', body: '', params: [], min_role: 'tech', needs_approval: false } : await api('GET', `/api/scripts/${id}`);
+  const ro = !can('tech') || (!can('admin') && (s.min_role === 'admin' || s.needs_approval));
+  const params = (s.params || []).map((p) => ({ ...p }));
   view.innerHTML = `<div class="page-head"><h1>${isNew ? 'New script' : esc(s.name)}</h1><div class="row">
       ${!isNew && can('tech') ? `<button class="btn" data-action="run-script-pick" data-id="${s.id}">Run on devices…</button><button class="btn danger" data-action="delete-script" data-id="${s.id}">Delete</button>` : ''}</div></div>
     <form class="card" id="sc-form"><fieldset ${ro ? 'disabled' : ''} style="border:0;padding:0;margin:0">
@@ -2861,11 +3137,40 @@ async function pageScriptEdit(view, id) {
         <div class="field"><label>Timeout (seconds)</label><input name="timeout" type="number" min="5" max="86400" value="${s.timeout}"></div>
       </div>
       <div class="field"><label>Description</label><input name="description" type="text" value="${esc(s.description)}"></div>
-      <div class="field"><label>Script</label><textarea name="body" class="code" spellcheck="false">${esc(s.body)}</textarea></div>
+      <div class="field"><label>Parameters <span class="small muted">— asked when the script runs; available as variables ($Name in PowerShell, $Name in bash/sh, Name in Python). Secret ones are masked in history and output.</span></label>
+        <div id="sc-params"></div><button type="button" class="btn sm" id="sc-addp">+ Parameter</button></div>
+      <div class="field"><label>Script</label><textarea name="body" class="code" spellcheck="false">${esc(s.body)}</textarea>
+        <div class="small muted">Passwords from the password vault: <code>{{vault:Entry name}}</code> (or <code>.username</code>), filled in per device's client and masked in the output.</div></div>
+      ${can('admin') ? `<div class="form-grid"><div class="field"><label>Who may run it</label><select name="min_role"><option value="tech" ${s.min_role !== 'admin' ? 'selected' : ''}>Technicians and admins</option><option value="admin" ${s.min_role === 'admin' ? 'selected' : ''}>Admins only</option></select></div>
+        <div class="field"><label>Approval</label><select name="needs_approval"><option value="0" ${s.needs_approval ? '' : 'selected'}>Runs straight away</option><option value="1" ${s.needs_approval ? 'selected' : ''}>A technician's run waits for an admin's approval</option></select></div></div>` : ''}
       <div class="row"><button class="btn primary">${isNew ? 'Create' : 'Save'}</button><a class="btn" href="#/scripts">Back</a>
       <span class="small muted">Exit code 0 = success. Output is captured from stdout/stderr (max 1 MB each).</span></div>
-    </fieldset></form>`;
+    </fieldset></form>
+    ${isNew ? '' : '<div class="card flush" style="margin-top:14px"><h2 style="padding:12px 14px 0">Version history</h2><div class="table-wrap"><table><thead><tr><th>Saved</th><th>By</th><th>Name</th><th></th></tr></thead><tbody id="sc-versions"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody></table></div></div>'}`;
   const form = $('#sc-form');
+  const drawParams = () => {
+    $('#sc-params').innerHTML = params.map((p, i) => `<div class="row" style="margin-bottom:6px;flex-wrap:nowrap">
+      <input data-pi="${i}" data-k="name" value="${esc(p.name)}" placeholder="Name (e.g. Domain)" style="max-width:170px">
+      <input data-pi="${i}" data-k="label" value="${esc(p.label || '')}" placeholder="Label shown when running">
+      <input data-pi="${i}" data-k="default" value="${esc(p.default || '')}" placeholder="Default" type="${p.secret ? 'password' : 'text'}" style="max-width:170px">
+      <label class="check small"><input type="checkbox" data-pi="${i}" data-k="secret" ${p.secret ? 'checked' : ''}> secret</label>
+      <label class="check small"><input type="checkbox" data-pi="${i}" data-k="required" ${p.required ? 'checked' : ''}> required</label>
+      <button type="button" class="btn sm" data-pdel="${i}">×</button></div>`).join('') || '<div class="small muted">No parameters</div>';
+  };
+  drawParams();
+  $('#sc-params').addEventListener('input', (e) => { const t = e.target.closest('[data-pi]'); if (t) params[Number(t.dataset.pi)][t.dataset.k] = t.type === 'checkbox' ? t.checked : t.value; if (t?.type === 'checkbox') drawParams(); });
+  $('#sc-params').addEventListener('click', (e) => { const d = e.target.closest('[data-pdel]'); if (d) { params.splice(Number(d.dataset.pdel), 1); drawParams(); } });
+  $('#sc-addp')?.addEventListener('click', () => { params.push({ name: '', label: '', default: '', secret: false }); drawParams(); });
+  if (!isNew) api('GET', `/api/scripts/${id}/versions`).then((vs) => {
+    $('#sc-versions').innerHTML = vs.map((v) => `<tr><td class="small">${fmtDate(v.saved_at)}</td><td class="small">${esc(v.saved_by || '')}</td><td>${esc(v.name)} <span class="small muted">(${esc(v.shell)})</span></td>
+      <td class="right nowrap"><button class="btn sm" data-ver-view="${v.id}">View</button> ${ro ? '' : `<button class="btn sm" data-ver-restore="${v.id}">Restore</button>`}</td></tr>`).join('') || '<tr><td colspan="4" class="empty">No earlier versions (each save keeps the previous one)</td></tr>';
+    $$('[data-ver-view]').forEach((b) => b.addEventListener('click', () => { const v = vs.find((x) => x.id === Number(b.dataset.verView)); openModal(`Version from ${fmtDate(v.saved_at)}`, `<pre class="out">${esc(v.body)}</pre>`, { wide: true }); }));
+    $$('[data-ver-restore]').forEach((b) => b.addEventListener('click', () => {
+      const v = vs.find((x) => x.id === Number(b.dataset.verRestore));
+      form.body.value = v.body; form.name.value = v.name; form.shell.value = v.shell; params.splice(0, params.length, ...(v.params || [])); drawParams();
+      toast('Earlier version loaded into the editor: Save to make it current (the current one is kept in the history)');
+    }));
+  }).catch(() => {});
   form.body.addEventListener('keydown', (e) => {
     if (e.key === 'Tab') { e.preventDefault(); const t = e.target; t.setRangeText('    ', t.selectionStart, t.selectionEnd, 'end'); }
   });
@@ -2873,9 +3178,11 @@ async function pageScriptEdit(view, id) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(form));
     f.timeout = Number(f.timeout);
+    f.params = params.filter((p) => p.name);
+    f.needs_approval = f.needs_approval === '1';
     const saved = isNew ? await api('POST', '/api/scripts', f) : await api('PUT', `/api/scripts/${id}`, f);
     toast('Script saved');
-    if (isNew) location.hash = `#/scripts/${saved.id}`;
+    if (isNew) location.hash = `#/scripts/${saved.id}`; else router();
   }));
 }
 
@@ -2903,10 +3210,11 @@ const INTERVALS = [[15, 'Every 15 minutes'], [60, 'Hourly'], [360, 'Every 6 hour
 const fmtInterval = (m) => (INTERVALS.find((i) => i[0] === m)?.[1]) || `Every ${m} min`;
 
 async function pageAutomation(view) {
-  const [schedules, clients, agents] = await Promise.all([api('GET', '/api/schedules'), api('GET', '/api/clients'), api('GET', '/api/agents')]);
-  state.autoRefs = { clients, agents, schedules };
+  const [schedules, clients, agents, gi] = await Promise.all([api('GET', '/api/schedules'), api('GET', '/api/clients'), api('GET', '/api/agents'), api('GET', '/api/groups')]);
+  state.autoRefs = { clients, agents, schedules, groups: gi.groups };
   const targetName = (s) => {
     if (s.target_type === 'all') return 'All devices';
+    if (s.target_type === 'group') return `Group: ${gi.groups.find((g) => String(g.id) === String(s.target_id))?.name || '?'}`;
     if (s.target_type === 'platform') return `All ${s.target_id} devices`;
     if (s.target_type === 'client') return `Client: ${clients.find((c) => String(c.id) === s.target_id)?.name || '?'}`;
     return `Device: ${agents.find((a) => a.id === s.target_id)?.hostname || '?'}`;
@@ -2921,7 +3229,7 @@ async function pageAutomation(view) {
 }
 
 async function editScheduleModal(id) {
-  const { clients, agents, schedules } = state.autoRefs;
+  const { clients, agents, schedules, groups = [] } = state.autoRefs;
   const scripts = await api('GET', '/api/scripts');
   const s = schedules.find((x) => String(x.id) === String(id)) || { name: '', script_id: scripts[0]?.id, target_type: 'all', target_id: '', interval_minutes: 1440, enabled: 1 };
   const m = openModal(id ? 'Edit scheduled task' : 'New scheduled task', `<form id="sch-form">
@@ -2929,7 +3237,7 @@ async function editScheduleModal(id) {
     <div class="field"><label>Script</label><select name="script_id">${scripts.map((x) => `<option value="${x.id}" ${x.id === s.script_id ? 'selected' : ''}>[${esc(x.category)}] ${esc(x.name)} (${x.shell})</option>`).join('')}</select></div>
     <div class="form-grid">
       <div class="field"><label>Target</label><select name="target_type">
-        <option value="all">All devices</option><option value="platform">Platform</option><option value="client">Client</option><option value="agent">Single device</option></select></div>
+        <option value="all">All devices</option><option value="platform">Platform</option><option value="client">Client</option><option value="group">Device group</option><option value="agent">Single device</option></select></div>
       <div class="field"><label>&nbsp;</label><select name="target_id"></select></div></div>
     <div class="field"><label>Interval</label><select name="interval_minutes">${INTERVALS.map(([v, l]) => `<option value="${v}" ${v === s.interval_minutes ? 'selected' : ''}>${l}</option>`).join('')}
       ${INTERVALS.some((i) => i[0] === s.interval_minutes) ? '' : `<option value="${s.interval_minutes}" selected>Every ${s.interval_minutes} min</option>`}</select></div>
@@ -2939,7 +3247,8 @@ async function editScheduleModal(id) {
   form.target_type.value = s.target_type;
   const fillTargets = () => {
     const t = form.target_type.value;
-    const opts = t === 'client' ? clients.map((c) => [c.id, c.name]) : t === 'agent' ? agents.map((a) => [a.id, a.hostname]) : t === 'platform' ? [['windows', 'Windows'], ['linux', 'Linux']] : [];
+    const opts = t === 'client' ? clients.map((c) => [c.id, c.name]) : t === 'agent' ? agents.map((a) => [a.id, a.hostname]) : t === 'group' ? groups.map((g) => [g.id, g.name])
+      : t === 'platform' ? Object.entries(PLATFORM_NAME).filter(([k]) => k !== 'android') : [];
     form.target_id.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(s.target_id) ? 'selected' : ''}>${esc(l)}</option>`).join('');
     form.target_id.disabled = t === 'all';
   };
@@ -2956,8 +3265,17 @@ async function editScheduleModal(id) {
 // ---------------- jobs ----------------
 async function pageJobs(view) {
   const draw = async () => {
-    const jobs = await api('GET', '/api/jobs?limit=300');
-    view.innerHTML = `<div class="page-head"><h1>Job history</h1></div>${jobsTable(jobs, { showHost: true })}`;
+    const [jobs, pending] = await Promise.all([api('GET', '/api/jobs?limit=300'), can('tech') ? api('GET', '/api/approvals') : []]);
+    view.innerHTML = `<div class="page-head"><h1>Job history</h1><a class="btn sm" href="/api/export/jobs?days=30" title="Jobs of the last 30 days as a spreadsheet (CSV)">Export CSV</a></div>
+      ${pending.length ? `<div class="card flush" style="margin-bottom:14px"><h2 style="padding:12px 14px 0">Waiting for approval (${pending.length})</h2><div class="table-wrap"><table><thead><tr><th>Job</th><th>Requested by</th><th>Devices</th><th></th></tr></thead><tbody>
+        ${pending.map((p) => `<tr><td><strong>${esc(p.name)}</strong><details><summary class="small muted">script</summary><pre class="out" style="max-height:200px">${esc(p.body)}</pre></details></td><td class="small">${esc(p.created_by)}<div class="muted">${fmtAgo(p.created_at)}</div></td>
+          <td class="small">${p.devices}: ${p.hosts.map(esc).join(', ')}${p.devices > p.hosts.length ? '…' : ''}</td>
+          <td class="right nowrap">${can('admin') ? `<button class="btn sm primary" data-appr="${p.batch_id}" data-op="approve">Approve</button> <button class="btn sm danger" data-appr="${p.batch_id}" data-op="reject">Reject</button>` : '<span class="small muted">an admin approves</span>'}</td></tr>`).join('')}
+        </tbody></table></div></div>` : ''}
+      ${jobsTable(jobs, { showHost: true })}`;
+    $$('[data-appr]').forEach((b) => b.addEventListener('click', guard(async () => {
+      await api('POST', `/api/approvals/${b.dataset.appr}/${b.dataset.op}`); toast(b.dataset.op === 'approve' ? 'Approved: the jobs are running' : 'Rejected'); draw();
+    })));
   };
   await draw();
   every(10000, draw);
@@ -2978,9 +3296,16 @@ async function pageBatch(view, batchId) {
 
 // ---------------- alerts ----------------
 async function pageAlerts(view) {
-  view.innerHTML = `<div class="page-head"><h1>Alerts</h1><select id="al-status" style="width:auto"><option value="active">Active</option><option value="resolved">Resolved</option><option value="all">All</option></select></div><div id="al-list"></div>`;
-  const draw = async () => { $('#al-list').innerHTML = alertsTable(await api('GET', `/api/alerts?status=${$('#al-status').value}`)); };
-  $('#al-status').addEventListener('change', guard(draw));
+  view.innerHTML = `<div class="page-head"><h1>Alerts</h1><div class="row">
+      <div class="seg">${[['active', 'Active'], ['mine', 'Assigned to me'], ['snoozed', 'Snoozed'], ['resolved', 'Resolved'], ['all', 'All']].map(([k, l]) => `<button class="btn sm" data-alst="${k}">${l}</button>`).join('')}</div>
+      <a class="btn sm" href="/api/export/alerts?days=90" title="Alerts of the last 90 days as a spreadsheet (CSV)">Export CSV</a>
+      ${can('admin') ? '<a class="btn sm" href="#/settings/email">Routing & email</a>' : ''}</div></div><div id="al-list"></div>`;
+  let st = state.alertTab || 'active';
+  const draw = async () => {
+    $$('[data-alst]').forEach((b) => b.classList.toggle('primary', b.dataset.alst === st));
+    $('#al-list').innerHTML = alertsTable(await api('GET', `/api/alerts?status=${st}`));
+  };
+  $$('[data-alst]').forEach((b) => b.addEventListener('click', guard(async () => { st = state.alertTab = b.dataset.alst; await draw(); })));
   await draw();
   every(20000, draw);
 }
@@ -3006,13 +3331,31 @@ async function pageSoftware(view) {
 }
 
 // ---------------- settings ----------------
-async function pageSettings(view) {
+const SETTINGS_TABS = [['general', 'General'], ['email', 'Email & alerts'], ['security', 'Security & sign-in'], ['fields', 'Custom fields'], ['users', 'Users'], ['audit', 'Audit log'], ['account', 'My account']];
+async function pageSettings(view, tab) {
   const admin = can('admin');
-  const [cfg, users, auditLog] = admin ? await Promise.all([api('GET', '/api/settings'), api('GET', '/api/users'), api('GET', '/api/audit')]) : [null, [], []];
-  const s = cfg?.settings;
-  const num = (k, label, hint) => `<div class="field"><label>${label}</label><input name="${k}" type="number" min="0" value="${s[k]}">${hint ? `<div class="small muted">${hint}</div>` : ''}</div>`;
-  view.innerHTML = `<div class="page-head"><h1>Settings</h1></div><div class="grid cols-2">
-    ${admin ? `<form class="card" id="set-form"><h2>Monitoring & alerting</h2>
+  tab = admin ? (SETTINGS_TABS.some(([k]) => k === tab) ? tab : 'general') : 'account';
+  const tabs = admin ? `<nav class="tabs">${SETTINGS_TABS.map(([k, l]) => `<a href="#/settings/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>` : '';
+  view.innerHTML = `<div class="page-head"><h1>Settings</h1></div>${tabs}<div id="set-tab"></div>`;
+  const el = $('#set-tab');
+  if (tab === 'account') return settingsAccount(el);
+  const cfg = await api('GET', '/api/settings');
+  const s = cfg.settings;
+  const num = (k, label, hint) => `<div class="field"><label>${label}</label><input name="${k}" type="number" min="0" value="${esc(s[k])}">${hint ? `<div class="small muted">${hint}</div>` : ''}</div>`;
+  const txt = (k, label, hint, ph = '', type = 'text') => `<div class="field"><label>${label}</label><input name="${k}" type="${type}" value="${esc(s[k] ?? '')}" placeholder="${esc(ph)}" ${type === 'password' ? 'autocomplete="new-password"' : ''}>${hint ? `<div class="small muted">${hint}</div>` : ''}</div>`;
+  const yesno = (k, label, yes, no, hint) => `<div class="field"><label>${label}</label><select name="${k}"><option value="1" ${Number(s[k]) ? 'selected' : ''}>${yes}</option><option value="0" ${Number(s[k]) ? '' : 'selected'}>${no}</option></select>${hint ? `<div class="small muted">${hint}</div>` : ''}</div>`;
+  const saveForm = (id, after) => $(`#${id}`)?.addEventListener('submit', guard(async (e) => {
+    e.preventDefault();
+    await api('PUT', '/api/settings', Object.fromEntries(new FormData(e.target)));
+    toast('Settings saved'); after?.();
+  }));
+  if (tab === 'email') return settingsEmail(el, s, { num, txt, yesno, saveForm });
+  if (tab === 'security') return settingsSecurity(el, s, { num, txt, yesno, saveForm });
+  if (tab === 'fields') return settingsFields(el, s);
+  if (tab === 'users') return settingsUsers(el);
+  if (tab === 'audit') return settingsAudit(el);
+  el.innerHTML = `<div class="grid cols-2">
+    ${admin ? `<form class="card" id="set-form" style="grid-column:1/-1"><h2>Monitoring & alerting</h2>
       <div class="form-grid">${num('cpu_threshold', 'CPU alert %', '3-check average; 0 disables')}${num('mem_threshold', 'Memory alert %')}${num('disk_threshold', 'Disk alert %')}${num('offline_minutes', 'Offline alert after (min)')}</div>
       <div class="form-grid">${num('checkin_seconds', 'Agent check-in (sec)')}${num('inventory_hours', 'Inventory refresh (hours)')}${num('update_scan_hours', 'OS update scan (hours)', '0 disables automatic scans')}${num('metric_retention_days', 'Keep metrics (days)')}${num('job_retention_days', 'Keep job output (days)')}${num('conn_retention_days', 'Keep connection log (days)')}</div>
       <div class="field"><label>Taskbar / tray icon (Windows and Linux desktops)</label><select name="tray_icon" style="width:auto">
@@ -3032,23 +3375,28 @@ async function pageSettings(view) {
           <div class="small muted">Give contacts access on the Contacts page.</div></div></div>
       <div class="field"><label>Alert webhook URL</label><input name="webhook_url" type="url" value="${esc(s.webhook_url)}" placeholder="https://hooks.slack.com/… or Discord / Teams / ntfy webhook"></div>
       <div class="row"><button class="btn primary">Save settings</button><button type="button" class="btn" data-action="test-webhook">Send test</button></div>
-      <p class="small muted">Current agent versions: Windows <span class="mono">${cfg.agent_versions.windows}</span>, Linux <span class="mono">${cfg.agent_versions.linux}</span>. Agents self-update when these change.</p></form>` : ''}
+      <p class="small muted">Current agent versions: Windows <span class="mono">${cfg.agent_versions.windows}</span>, Linux <span class="mono">${cfg.agent_versions.linux}</span>, macOS <span class="mono">${cfg.agent_versions.macos}</span>, pfSense/BusyBox <span class="mono">${cfg.agent_versions.busybox}</span>. Agents self-update when these change.</p></form>` : ''}
+  </div>`;
+  saveForm('set-form');
+}
+
+// ---- Settings → My account: password, email, two-factor sign-in ----
+async function settingsAccount(el) {
+  const me = await api('GET', '/api/me');
+  el.innerHTML = `<div class="grid cols-2">
     <form class="card" id="pw-form"><h2>Change my password</h2>
       <div class="field"><label>Current password</label><input name="current" type="password" autocomplete="current-password" required></div>
       <div class="field"><label>New password (min 10 chars)</label><input name="password" type="password" autocomplete="new-password" minlength="10" required></div>
       <button class="btn primary">Update password</button></form>
-    ${admin ? `<div class="card"><h2>Users</h2><table><thead><tr><th>User</th><th>Role</th><th>Last login</th><th></th></tr></thead><tbody>
-      ${users.map((u) => `<tr><td>${esc(u.username)}</td><td><select data-role-user="${u.id}" style="width:auto">${['viewer', 'tech', 'admin'].map((r) => `<option ${r === u.role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
-        <td class="small">${u.last_login ? fmtAgo(u.last_login) : 'never'}</td><td class="right nowrap"><button class="btn sm" data-action="reset-pw" data-id="${u.id}" data-name="${esc(u.username)}">Reset password</button> ${u.id !== state.user.id ? `<button class="btn sm danger" data-action="delete-user" data-id="${u.id}" data-name="${esc(u.username)}">Delete</button>` : ''}</td></tr>`).join('')}
-      </tbody></table>
-      <form id="user-form" style="margin-top:14px"><div class="form-grid">
-        <div class="field"><label>Username</label><input name="username" type="text" required></div>
-        <div class="field"><label>Password</label><input name="password" type="password" minlength="10" autocomplete="new-password" required></div>
-        <div class="field"><label>Role</label><select name="role"><option value="tech">tech (run scripts)</option><option value="viewer">viewer (read-only)</option><option value="admin">admin</option></select></div></div>
-        <button class="btn">Add user</button></form></div>
-    <div class="card flush" style="grid-column:1/-1"><h2>Audit log</h2><div class="table-wrap" style="max-height:420px"><table><thead><tr><th>When</th><th>User</th><th>Action</th><th>Detail</th></tr></thead><tbody>
-      ${auditLog.map((r) => `<tr><td class="small nowrap">${fmtDate(r.ts)}</td><td>${esc(r.username)}</td><td class="mono small">${esc(r.action)}</td><td class="small">${esc(r.detail)}</td></tr>`).join('')}
-    </tbody></table></div></div>` : ''}
+    <div class="card"><h2>Two-factor sign-in</h2>
+      <p class="small">${me.totp_on ? `${badge('on', 'ok')} You enter a code from your authenticator app after your password.` : `${badge('off', 'warn')} Protect your account with a code from an authenticator app.`}</p>
+      ${me.totp_on ? (me.require_2fa ? '<p class="small muted">Required on this server; an admin can reset it for you if you lose your phone.</p>' : '<button class="btn" id="tfa-off">Turn off</button>') : '<button class="btn primary" id="tfa-on">Set up</button>'}</div>
+    <form class="card" id="me-form"><h2>Email</h2>
+      <div class="field"><label>My email address</label><input name="email" type="email" value="${esc(me.email || '')}" placeholder="you@company.com">
+        <div class="small muted">For alert routing, escalations, approval requests and single sign-on.</div></div>
+      <button class="btn primary">Save</button></form>
+    <div class="card"><h2>What I may do</h2><p class="small">Role: <strong>${esc(me.role)}</strong>${me.scope?.length ? ' · limited to some clients' : ''}</p>
+      <ul class="small">${Object.entries(me.can || {}).map(([k, v]) => `<li>${v ? '✓' : '✗'} ${esc({ remote: 'Remote control', terminal: 'Terminal', files: 'File transfer', scripts: 'Run scripts and commands', policies: 'Change policies and monitors' }[k] || k)}</li>`).join('')}</ul></div>
   </div>`;
   $('#pw-form').addEventListener('submit', guard(async (e) => {
     e.preventDefault();
@@ -3056,21 +3404,192 @@ async function pageSettings(view) {
     await api('POST', '/api/me/password', { current: f.get('current'), password: f.get('password') });
     e.target.reset(); toast('Password updated');
   }));
-  if (!admin) return;
-  $('#set-form').addEventListener('submit', guard(async (e) => {
-    e.preventDefault();
-    await api('PUT', '/api/settings', Object.fromEntries(new FormData(e.target)));
-    toast('Settings saved');
+  $('#me-form').addEventListener('submit', guard(async (e) => { e.preventDefault(); await api('PUT', '/api/me', { email: new FormData(e.target).get('email') }); toast('Saved'); }));
+  $('#tfa-on')?.addEventListener('click', guard(async () => { await renderTwoFactorSetup(); router(); }));
+  $('#tfa-off')?.addEventListener('click', guard(async () => {
+    const ok = await formModal('Turn off two-factor sign-in', '<div class="field"><label>Your password</label><input name="password" type="password" autocomplete="current-password" required></div>',
+      { okLabel: 'Turn off', danger: true, submit: (d) => api('POST', '/api/me/2fa/disable', { password: d.password }) });
+    if (ok) { toast('Two-factor sign-in is off'); router(); }
   }));
-  $('#user-form').addEventListener('submit', guard(async (e) => {
-    e.preventDefault();
-    await api('POST', '/api/users', Object.fromEntries(new FormData(e.target)));
-    toast('User added'); router();
+}
+
+// ---- Settings → Email & alerts: SMTP, who gets which alerts, escalation, weekly report ----
+async function settingsEmail(el, s, { num, txt, yesno, saveForm }) {
+  const [rules, clients, users] = await Promise.all([api('GET', '/api/notify-rules'), api('GET', '/api/clients'), api('GET', '/api/users')]);
+  const clientName = (id) => clients.find((c) => c.id === id)?.name || `#${id}`;
+  const desc = (r) => [r.match.clients?.length ? `clients: ${r.match.clients.map(clientName).join(', ')}` : '', r.match.sites?.length ? `sites: ${r.match.sites.join(', ')}` : '',
+    r.match.tags?.length ? `tags: ${r.match.tags.join(', ')}` : '', r.match.severities?.length ? r.match.severities.join('/') : '', r.match.types ? `types: ${r.match.types}` : ''].filter(Boolean).join(' · ') || 'every alert';
+  el.innerHTML = `<div class="grid cols-2">
+    <form class="card" id="smtp-form"><h2>Email (SMTP)</h2>
+      <div class="form-grid">${txt('smtp_host', 'SMTP server', '', 'smtp.office365.com')}${num('smtp_port', 'Port', '587 for STARTTLS, 465 for TLS')}
+        <div class="field"><label>Security</label><select name="smtp_security">${[['starttls', 'STARTTLS (port 587)'], ['tls', 'TLS (port 465)'], ['none', 'None (internal relay only)']].map(([k, l]) => `<option value="${k}" ${s.smtp_security === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+      <div class="form-grid">${txt('smtp_user', 'Username', 'Empty = no sign-in')}${txt('smtp_pass', 'Password', '', '', 'password')}${txt('smtp_from', 'From address', '', 'rmm@yourcompany.com')}</div>
+      ${yesno('smtp_insecure', 'Certificate check', 'Skip it (self-signed relay)', 'Check the server certificate')}
+      <div class="row"><button class="btn primary">Save</button><button type="button" class="btn" id="test-mail">Send test email</button></div></form>
+    <form class="card" id="alertmail-form"><h2>Alert email, escalation & report</h2>
+      ${txt('alert_email', 'Email every new alert to', 'Comma separated. Routing rules below can send specific alerts elsewhere.', 'helpdesk@yourcompany.com')}
+      <div class="form-grid">${num('escalate_minutes', 'Escalate critical alerts after (min)', 'Not acknowledged in this time; 0 = off')}${txt('escalate_email', 'Escalate to', '', 'oncall@yourcompany.com')}</div>
+      <div class="form-grid">${txt('report_email', 'Weekly report to', 'Fleet health, alerts, patching, failed jobs and stale devices; empty = off')}
+        <div class="field"><label>Sent on</label><select name="report_day">${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => `<option value="${i}" ${Number(s.report_day) === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div>
+        ${num('report_hour', 'At (hour, server time)')}</div>
+      <div class="row"><button class="btn primary">Save</button><button type="button" class="btn" id="test-webhook-btn" data-action="test-webhook">Test default webhook</button></div></form>
+    <div class="card flush" style="grid-column:1/-1"><div class="row" style="justify-content:space-between;padding:12px 14px 0"><h2 style="margin:0">Alert routing rules</h2><button class="btn sm primary" id="rule-new">+ Add rule</button></div>
+      <p class="small muted" style="padding:0 14px">Checked top to bottom for every new alert: each matching rule emails, posts to its webhook, assigns or opens a ticket. "Stop" ends the list for that alert. The default webhook (General) and the alert email above always get everything. Recovery notices go to the same places.</p>
+      <div class="table-wrap"><table><thead><tr><th>Rule</th><th>Matches</th><th>Then</th><th>Escalation</th><th></th></tr></thead><tbody>
+      ${rules.map((r) => `<tr><td><strong>${esc(r.name)}</strong>${r.enabled ? '' : ` ${badge('off', 'muted')}`}</td><td class="small">${esc(desc(r))}</td>
+        <td class="small">${[r.email ? `email ${esc(r.email)}` : '', r.webhook ? 'webhook' : '', r.assign_to ? `assign to ${esc(r.assign_to)}` : '', r.ticket ? 'open a ticket' : '', r.stop ? '<strong>stop</strong>' : ''].filter(Boolean).join(' · ') || '—'}</td>
+        <td class="small">${r.escalate_minutes ? `after ${r.escalate_minutes} min → ${esc(r.escalate_email || r.email || '')}` : '—'}</td>
+        <td class="right nowrap"><button class="btn sm" data-rule-edit="${r.id}">Edit</button> <button class="btn sm danger" data-rule-del="${r.id}">Delete</button></td></tr>`).join('') || '<tr><td colspan="5" class="empty">No rules: alerts go to the default webhook and alert email only</td></tr>'}
+      </tbody></table></div></div></div>`;
+  saveForm('smtp-form'); saveForm('alertmail-form');
+  $('#test-mail').addEventListener('click', guard(async () => {
+    const to = await formModal('Send a test email', '<div class="field"><label>To</label><input name="to" type="email" required></div>', { okLabel: 'Send', submit: (d) => api('POST', '/api/settings/test-email', { to: d.to }) });
+    if (to) toast('Test email sent');
   }));
-  $$('[data-role-user]').forEach((sel) => sel.addEventListener('change', guard(async () => {
-    try { await api('PUT', `/api/users/${sel.dataset.roleUser}`, { role: sel.value }); toast('Role updated'); }
-    catch (err) { router(); throw err; }
+  const editRule = async (r = { match: {}, enabled: 1 }) => {
+    const sev = r.match.severities || [];
+    const ok = await formModal(r.id ? 'Edit routing rule' : 'New routing rule', `
+      <div class="field"><label>Name</label><input name="name" value="${esc(r.name || '')}" required></div>
+      <h3>When an alert…</h3>
+      <div class="field"><label>is for these clients (none ticked = any)</label><div class="checkgrid">${clients.map((c) => `<label class="check"><input type="checkbox" name="clients" data-multi="1" value="${c.id}" ${r.match.clients?.includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')}</div></div>
+      <div class="form-grid"><div class="field"><label>sites (comma separated)</label><input name="sites" value="${esc((r.match.sites || []).join(', '))}"></div>
+        <div class="field"><label>device tags (any of)</label><input name="tags" value="${esc((r.match.tags || []).join(', '))}"></div></div>
+      <div class="field"><label>severity</label><div class="row">${['critical', 'warning', 'info'].map((x) => `<label class="check"><input type="checkbox" name="severities" data-multi="1" value="${x}" ${sev.includes(x) ? 'checked' : ''}> ${x}</label>`).join('')}</div></div>
+      <div class="field"><label>type (comma separated; * at the end matches the start)</label><input name="types" value="${esc(r.match.types || '')}" placeholder="offline, disk, monitor:*, service:*, patch-failed"></div>
+      <h3>…then</h3>
+      <div class="form-grid"><div class="field"><label>Email to</label><input name="email" value="${esc(r.email || '')}" placeholder="a@x.com, b@x.com"></div>
+        <div class="field"><label>Post to webhook</label><input name="webhook" value="${esc(r.webhook || '')}" placeholder="https://…"></div></div>
+      <div class="form-grid"><div class="field"><label>Assign to</label><select name="assign_to"><option value="">— nobody —</option>${users.map((u) => `<option ${u.username === r.assign_to ? 'selected' : ''}>${esc(u.username)}</option>`).join('')}</select></div>
+        <div class="field"><label>Escalate if not acknowledged after (min, 0 = no)</label><input name="escalate_minutes" type="number" min="0" value="${r.escalate_minutes || 0}"></div>
+        <div class="field"><label>Escalate to (empty = the email above)</label><input name="escalate_email" value="${esc(r.escalate_email || '')}"></div></div>
+      <label class="check"><input type="checkbox" name="ticket" ${r.ticket ? 'checked' : ''}> Open a ticket</label>
+      <label class="check"><input type="checkbox" name="stop" ${r.stop ? 'checked' : ''}> Stop: don't check the rules below for this alert</label>
+      <label class="check"><input type="checkbox" name="enabled" ${r.enabled ? 'checked' : ''}> Enabled</label>`, {
+      wide: true, submit: (d) => {
+        const body = { name: d.name, enabled: d.enabled, email: d.email, webhook: d.webhook, assign_to: d.assign_to, ticket: d.ticket, stop: d.stop,
+          escalate_minutes: Number(d.escalate_minutes) || 0, escalate_email: d.escalate_email,
+          match: { clients: (d.clients || []).map(Number), sites: d.sites, tags: d.tags, severities: d.severities || [], types: d.types } };
+        return r.id ? api('PUT', `/api/notify-rules/${r.id}`, body) : api('POST', '/api/notify-rules', body);
+      },
+    });
+    if (ok) router();
+  };
+  $('#rule-new').addEventListener('click', guard(() => editRule()));
+  $$('[data-rule-edit]').forEach((b) => b.addEventListener('click', guard(() => editRule(rules.find((r) => r.id === Number(b.dataset.ruleEdit))))));
+  $$('[data-rule-del]').forEach((b) => b.addEventListener('click', guard(async () => {
+    if (!await confirmDialog('Delete this routing rule?', { okLabel: 'Delete', danger: true })) return;
+    await api('DELETE', `/api/notify-rules/${b.dataset.ruleDel}`); router();
   })));
+}
+
+// ---- Settings → Security & sign-in ----
+function settingsSecurity(el, s, { num, txt, yesno, saveForm }) {
+  el.innerHTML = `<div class="grid cols-2">
+    <form class="card" id="sec-form"><h2>Security</h2>
+      ${yesno('require_2fa', 'Two-factor sign-in', 'Required for every user', 'Optional (each user decides)', 'Users without it are asked to set it up at their next sign-in. Single-sign-on users get theirs from the identity provider.')}
+      ${yesno('allow_remote', 'Remote control (screen)', 'Allowed', 'Turned off for everyone')}
+      ${yesno('allow_terminal', 'Terminal / remote shell', 'Allowed', 'Turned off for everyone')}
+      ${yesno('allow_files', 'File transfer & file browser', 'Allowed', 'Turned off for everyone')}
+      <div class="form-grid">${num('approval_devices', 'Scripts on more than N devices need approval', 'A tech\'s job waits until an admin approves it; 0 = off. Scripts can also always require approval.')}
+        ${num('audit_retention_days', 'Keep the audit log (days)', 'At least 30')}</div>
+      <button class="btn primary">Save</button></form>
+    <form class="card" id="sso-form"><h2>Single sign-on (OpenID Connect)</h2>
+      <p class="small muted">Microsoft Entra ID, Google Workspace, Okta, Authentik, Keycloak… Register HostPilot as a web app with redirect URI <code>${esc(location.origin)}/sso/callback</code>.</p>
+      ${txt('oidc_issuer', 'Issuer URL', 'e.g. https://login.microsoftonline.com/&lt;tenant id&gt;/v2.0', 'https://…')}
+      <div class="form-grid">${txt('oidc_client_id', 'Client ID')}${txt('oidc_client_secret', 'Client secret', '', '', 'password')}</div>
+      <div class="form-grid">${txt('oidc_label', 'Button text', '', 'Sign in with Microsoft')}
+        ${yesno('oidc_auto_create', 'Unknown people', 'Create an account for them', 'Refuse (an admin adds their email to a user first)')}
+        <div class="field"><label>Role for new accounts</label><select name="oidc_default_role">${['viewer', 'tech', 'admin'].map((r) => `<option ${s.oidc_default_role === r ? 'selected' : ''}>${r}</option>`).join('')}</select></div></div>
+      <button class="btn primary">Save</button></form></div>`;
+  saveForm('sec-form'); saveForm('sso-form');
+}
+
+// ---- Settings → Custom fields ----
+function settingsFields(el, s) {
+  let defs = []; try { defs = JSON.parse(s.custom_fields || '[]'); } catch { defs = []; }
+  const draw = () => {
+    el.innerHTML = `<div class="card"><h2>Custom fields</h2><p class="small muted">Extra fields on every device (for example asset tag, cost centre, location, contract). Edit them on a device's Settings tab; use them in device groups, the device list and the CSV export.</p>
+      <table><thead><tr><th>Label</th><th>Key</th><th></th></tr></thead><tbody>${defs.map((f, i) => `<tr><td><input data-cf="${i}" data-k="label" value="${esc(f.label)}"></td><td class="mono small">${esc(f.key || '(from label)')}</td>
+        <td class="right"><button class="btn sm danger" data-cf-del="${i}">Remove</button></td></tr>`).join('') || '<tr><td colspan="3" class="empty">No custom fields yet</td></tr>'}</tbody></table>
+      <div class="row" style="margin-top:10px"><input id="cf-new" placeholder="New field, e.g. Asset tag" style="max-width:280px"><button class="btn" id="cf-add">Add</button><span class="grow"></span><button class="btn primary" id="cf-save">Save</button></div></div>`;
+    $$('[data-cf]').forEach((i) => i.addEventListener('input', () => { defs[Number(i.dataset.cf)].label = i.value; }));
+    $$('[data-cf-del]').forEach((b) => b.addEventListener('click', () => { defs.splice(Number(b.dataset.cfDel), 1); draw(); }));
+    $('#cf-add').addEventListener('click', () => { const v = $('#cf-new').value.trim(); if (v) { defs.push({ label: v, key: v.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').replace(/^[^a-z]+/, '') || 'field' }); draw(); } });
+    $('#cf-save').addEventListener('click', guard(async () => { const r = await api('PUT', '/api/settings', { custom_fields: JSON.stringify(defs) }); defs = JSON.parse(r.custom_fields || '[]'); toast('Custom fields saved'); draw(); }));
+  };
+  draw();
+}
+
+// ---- Settings → Users: roles, customer scope, per-action permissions, 2FA, disable ----
+async function settingsUsers(el) {
+  const [users, clients, PERM] = await Promise.all([api('GET', '/api/users'), api('GET', '/api/clients'), api('GET', '/api/permissions')]);
+  const cname = (id) => clients.find((c) => c.id === id)?.name || `#${id}`;
+  el.innerHTML = `<div class="card flush"><div class="row" style="justify-content:space-between;padding:12px 14px 0"><h2 style="margin:0">Users</h2><button class="btn sm primary" id="user-new">+ Add user</button></div>
+    <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Clients</th><th>Restrictions</th><th>2FA</th><th>Last sign-in</th><th></th></tr></thead><tbody>
+    ${users.map((u) => `<tr class="${u.disabled ? 'muted' : ''}"><td><strong>${esc(u.username)}</strong>${u.disabled ? ` ${badge('disabled', 'bad')}` : ''}${u.sso ? ` ${badge('SSO', 'info')}` : ''}<div class="small muted">${esc(u.email || '')}</div></td>
+      <td>${esc(u.role)}</td><td class="small">${u.role === 'admin' ? 'all' : u.scope?.length ? u.scope.map((id) => esc(cname(id))).join(', ') : 'all'}</td>
+      <td class="small">${u.role === 'viewer' ? 'read-only' : u.role === 'admin' ? '—' : Object.keys(u.perms || {}).map((k) => `no ${esc(k)}`).join(', ') || '—'}</td>
+      <td>${u.totp_on ? badge('on', 'ok') : badge('off', 'muted')}</td><td class="small">${u.last_login ? fmtAgo(u.last_login) : 'never'}</td>
+      <td class="right nowrap"><button class="btn sm" data-user-edit="${u.id}">Edit</button></td></tr>`).join('')}
+    </tbody></table></div></div>`;
+  const edit = async (u) => {
+    const isNew = !u;
+    u = u || { role: 'tech', scope: [], perms: {} };
+    const pending = formModal(isNew ? 'Add user' : `User ${u.username}`, `
+      <div class="form-grid">${isNew ? '<div class="field"><label>Username</label><input name="username" required></div><div class="field"><label>Password (min 10)</label><input name="password" type="password" minlength="10" autocomplete="new-password" required></div>' : ''}
+        <div class="field"><label>Email</label><input name="email" type="email" value="${esc(u.email || '')}"></div>
+        <div class="field"><label>Role</label><select name="role">${[['viewer', 'viewer: sees, changes nothing'], ['tech', 'tech: works on devices'], ['admin', 'admin: everything']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+      <div class="field"><label>Clients this user sees (none ticked = all; admins always see all)</label><div class="checkgrid">${clients.map((c) => `<label class="check"><input type="checkbox" name="scope" data-multi="1" value="${c.id}" ${u.scope?.includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<span class="small muted">No clients yet</span>'}</div></div>
+      <div class="field"><label>Tech may (untick to take away)</label>${Object.entries(PERM).map(([k, l]) => `<label class="check"><input type="checkbox" name="perm_${k}" ${u.perms?.[k] === false ? '' : 'checked'}> ${esc(l)}</label>`).join('')}</div>
+      ${isNew ? '' : `<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:8px">
+        <button type="button" class="btn sm" data-uact="password">Reset password</button>
+        ${u.totp_on ? '<button type="button" class="btn sm" data-uact="reset_2fa">Reset 2FA</button>' : ''}
+        <button type="button" class="btn sm" data-uact="sign_out">Sign out everywhere</button>
+        ${u.id !== state.user.id ? `<button type="button" class="btn sm ${u.disabled ? '' : 'danger'}" data-uact="${u.disabled ? 'enable' : 'disable'}">${u.disabled ? 'Enable account' : 'Disable account'}</button>
+        <button type="button" class="btn sm danger" data-uact="delete">Delete</button>` : ''}</div>`}`, {
+      wide: true, okLabel: isNew ? 'Add user' : 'Save', submit: (d) => {
+        const perms = Object.fromEntries(Object.keys(PERM).map((k) => [k, !!d[`perm_${k}`]]));
+        const body = { email: d.email, role: d.role, scope: (d.scope || []).map(Number), perms };
+        return isNew ? api('POST', '/api/users', { ...body, username: d.username, password: d.password }) : api('PUT', `/api/users/${u.id}`, body);
+      },
+    });
+    // account actions inside the dialog (this dialog only)
+    $('#modal-root .modal')?.addEventListener('click', guard(async (e) => {
+      const act = e.target.closest('[data-uact]')?.dataset.uact;
+      if (!act) return;
+      if (act === 'password') { closeModal(); return ACTIONS['reset-pw']({ dataset: { id: u.id, name: u.username } }); }
+      if (act === 'delete') { closeModal(); if (!await confirmDialog(`Delete user ${u.username}? Use "Disable" instead to keep their history readable.`, { okLabel: 'Delete', danger: true })) return; await api('DELETE', `/api/users/${u.id}`); router(); return; }
+      const body = { reset_2fa: { reset_2fa: true }, sign_out: { sign_out: true }, disable: { disabled: true }, enable: { disabled: false } }[act];
+      await api('PUT', `/api/users/${u.id}`, body);
+      closeModal(); toast({ reset_2fa: 'Two-factor sign-in reset: they set it up again at their next sign-in', sign_out: 'Signed out of every session', disable: 'Account disabled and signed out', enable: 'Account enabled' }[act]); router();
+    }));
+    const r = await pending;
+    if (r) { toast(isNew ? 'User added' : 'User saved'); router(); }
+  };
+  $('#user-new').addEventListener('click', guard(() => edit()));
+  $$('[data-user-edit]').forEach((b) => b.addEventListener('click', guard(() => edit(users.find((x) => x.id === Number(b.dataset.userEdit))))));
+}
+
+// ---- Settings → Audit log: filter, export ----
+async function settingsAudit(el) {
+  let q = '', days = '30';
+  el.innerHTML = `<div class="toolbar"><input type="search" id="au-q" placeholder="Filter: user, action (e.g. remote., login, job.), detail…">
+      <select id="au-days" style="width:auto"><option value="1">Last day</option><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="365">Last year</option><option value="0">Everything kept</option></select>
+      <span class="grow"></span><a class="btn sm" id="au-csv" href="#">Export CSV</a></div>
+    <div class="card flush"><div class="table-wrap" style="max-height:70vh"><table><thead><tr><th>When</th><th>User</th><th>Action</th><th>Detail</th></tr></thead><tbody id="au-body"></tbody></table></div></div>
+    <p class="small muted">Sign-ins (and failed ones), remote and terminal sessions, scripts and commands, bulk actions, approvals, policy, monitor, setting and permission changes. Kept as set under Security.</p>`;
+  const qs = () => new URLSearchParams({ q, days }).toString();
+  const load = async () => {
+    const rows = await api('GET', `/api/audit?${qs()}`);
+    $('#au-body').innerHTML = rows.map((r) => `<tr><td class="small nowrap">${fmtDate(r.ts)}</td><td>${esc(r.username)}</td><td class="mono small">${esc(r.action)}</td><td class="small">${esc(r.detail)}</td></tr>`).join('')
+      || '<tr><td colspan="4" class="empty">Nothing matches</td></tr>';
+    $('#au-csv').href = `/api/audit?${qs()}&format=csv`;
+  };
+  let t = null;
+  $('#au-q').addEventListener('input', (e) => { q = e.target.value.trim(); clearTimeout(t); t = setTimeout(guard(load), 300); });
+  $('#au-days').addEventListener('change', guard(async (e) => { days = e.target.value; await load(); }));
+  $('#au-csv').addEventListener('click', (e) => { e.preventDefault(); location.href = $('#au-csv').href; });
+  await load();
 }
 
 async function bulkSoftwareModal(ids) {
@@ -3140,9 +3659,24 @@ const ACTIONS = {
   'refresh-inv': async (el) => { await api('POST', `/api/agents/${el.dataset.id}/inventory`); toast('Inventory refresh requested'); },
   'cancel-job': async (el) => { await api('POST', `/api/jobs/${el.dataset.id}/cancel`); toast('Job cancelled'); },
   alert: async (el) => { await api('POST', `/api/alerts/${el.dataset.id}/${el.dataset.op}`); updateAlertBadge(); router(); },
+  'alert-more': async (el) => {
+    const users = await api('GET', '/api/users');
+    const act = async (op, body, msg) => { await api('POST', `/api/alerts/${el.dataset.id}/${op}`, body); toast(msg); updateAlertBadge(); router(); };
+    popMenu(el, [
+      { label: 'Assign to me', icon: '👤', run: () => act('assign', { username: state.user.username }, 'Assigned to you') },
+      ...users.filter((u) => u.username !== state.user.username && u.role !== 'viewer').slice(0, 12).map((u) => ({ label: `Assign to ${u.username}`, run: () => act('assign', { username: u.username }, `Assigned to ${u.username}`) })),
+      { label: 'Unassign', run: () => act('assign', { username: '' }, 'Unassigned') }, '-',
+      ...[[60, '1 hour'], [240, '4 hours'], [1440, '1 day'], [10080, '1 week']].map(([m, l]) => ({ label: `Snooze ${l}`, icon: '💤', run: () => act('snooze', { minutes: m }, `Snoozed for ${l}`) })),
+      { label: 'Wake up (unsnooze)', run: () => act('snooze', { minutes: 0 }, 'Back in the active list') },
+    ]);
+  },
   'uninstall-agent': async (el) => {
     if (!await confirmDialog('Uninstall the agent from this host? It will stop reporting once it processes the request.', { okLabel: 'Uninstall', danger: true })) return;
     await api('DELETE', `/api/agents/${el.dataset.id}?uninstall=1`); toast('Uninstall queued');
+  },
+  'delete-agent-here': async (el) => {
+    if (!await confirmDialog(`Remove the record of ${el.dataset.name} and its history? If its agent is still installed it is locked out.`, { okLabel: 'Remove', danger: true })) return;
+    await api('DELETE', `/api/agents/${el.dataset.id}`); toast('Removed'); router();
   },
   'delete-agent': async (el) => {
     if (!await confirmDialog('Remove this device and all its history? If the agent is still installed it will be locked out (use Uninstall first).', { okLabel: 'Remove', danger: true })) return;
@@ -3423,6 +3957,10 @@ const DEV_COLS = [
   { id: 'agent_version', label: 'Agent', text: (a) => a.agent_version || '', cell: (a) => `<span class="mono small">${esc(a.agent_version || '')}</span>${a.update_pending ? ` ${badge('update', 'info')}` : ''}` },
   { id: 'enrolled', label: 'Enrolled', text: () => '', cell: (a) => `<span class="small nowrap">${a.enrolled_at ? new Date(a.enrolled_at).toLocaleDateString() : ''}</span>` },
   { id: 'id', label: 'Device ID', text: (a) => a.id, cell: (a) => `<span class="mono small">${esc(a.id)}</span>` },
+  { id: 'site', label: 'Site', text: (a) => a.site || '', cell: (a) => esc(a.site || '') },
+  { id: 'tags', label: 'Tags', text: (a) => (a.tags || []).map((t) => `#${t} ${t}`).join(' '), cell: (a) => (a.tags || []).map((t) => `<span class="badge muted">${esc(t)}</span>`).join(' ') },
+  { id: 'load', label: 'Load', text: () => '', cell: (a) => `<span class="mono small">${esc(a.load_avg || '')}</span>` },
+  { id: 'custom', label: 'Custom fields', text: (a) => Object.values(a.custom || {}).join(' '), cell: (a) => `<span class="small">${Object.entries(a.custom || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join('<br>')}</span>` },
 ];
 const DEV_COL = new Map(DEV_COLS.map((c) => [c.id, c]));
 function deviceColumns() {
@@ -3858,7 +4396,8 @@ async function patchPoliciesTab(el) {
 
 async function patchPolicyEdit(view, id) {
   const isNew = id === 'new';
-  const [clients, agents, meta, list] = await Promise.all([api('GET', '/api/clients'), api('GET', '/api/agents'), api('GET', '/api/patch/meta'), api('GET', '/api/patch/policies')]);
+  const [clients, agents, meta, list, gi] = await Promise.all([api('GET', '/api/clients'), api('GET', '/api/agents'), api('GET', '/api/patch/meta'), api('GET', '/api/patch/policies'), api('GET', '/api/groups')]);
+  const groups = gi.groups;
   const p = isNew ? { name: '', enabled: true, target: { platform: 'any', clients: [], classes: [], agents: [] }, schedule: { days: [3], start: '03:00', hours: 2 },
     options: { wake: false, restore_point: true, daytime: true, min_uptime: 20 }, reboot: { mode: 'notify', delay: 15 },
     approval: { auto_approve: ['security', 'critical', 'definition'], auto_deny: ['driver', 'feature'] } } : list.find((x) => String(x.id) === String(id));
@@ -3879,6 +4418,7 @@ async function patchPolicyEdit(view, id) {
         <div class="field"><label>Platform</label><select name="platform" ${ro ? 'disabled' : ''}>${[['any', 'Any'], ['windows', 'Windows'], ['linux', 'Linux'], ['macos', 'macOS']].map(([k, l]) => `<option value="${k}" ${p.target.platform === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div class="field"><label>Device types (none = all)</label><div class="row">${TARGET_CLASSES.map(([k, l]) => chk('classes', k, l, p.target.classes.includes(k))).join('')}</div></div>
         <div class="field"><label>Clients (none = all)</label><div class="check-list">${clients.map((c) => chk('clients', c.id, esc(c.name), p.target.clients.includes(c.id))).join('') || '<span class="muted small">No clients</span>'}</div></div>
+        ${targetExtrasHtml(p.target, groups, agents)}
         <details ${p.target.agents.length ? 'open' : ''}><summary class="small">Or pick specific devices (overrides the filters above)</summary>
           <div class="check-list" style="max-height:220px">${agents.map((a) => chk('agents', a.id, `${esc(a.hostname)} <span class="muted small">${esc(a.client_name || '')}</span>`, p.target.agents.includes(a.id))).join('')}</div></details>
       </div>
@@ -3898,7 +4438,10 @@ async function patchPolicyEdit(view, id) {
       <div class="card" style="grid-column:1/-1"><h2>Automatic approval</h2>
         <p class="small muted">New updates of each type are approved or denied automatically. "Manual" types wait under Patch manager → Approvals. A manual decision there always wins.</p>
         <table class="dash" style="max-width:560px"><thead><tr><th>Update type</th><th class="center">Approve</th><th class="center">Manual</th><th class="center">Deny</th></tr></thead>
-        <tbody>${meta.categories.map(([k, l]) => catRadio(k, l)).join('')}</tbody></table></div>
+        <tbody>${meta.categories.map(([k, l]) => catRadio(k, l)).join('')}</tbody></table>
+        <div class="field" style="max-width:420px;margin-top:12px"><label>Staged rollout: approve automatically only after an update has been out for (days)</label>
+          <input type="number" name="defer_days" min="0" max="90" value="${p.approval.defer_days || 0}" ${ro ? 'disabled' : ''}>
+          <div class="small muted">0 = right away. Give a pilot group's policy 0 and everyone else's 7: the pilot devices get updates first, the rest a week later if nothing broke. Policies are matched top to bottom, so put the pilot policy above the broad one.</div></div></div>
       ${ro ? '' : '<div style="grid-column:1/-1"><button class="btn primary">Save patch policy</button></div>'}
     </form>`;
   $('#pp-form').addEventListener('submit', guard(async (e) => {
@@ -3907,11 +4450,11 @@ async function patchPolicyEdit(view, id) {
     const cats = meta.categories.map(([k]) => [k, f.get(`cat-${k}`)]);
     const body = {
       name: f.get('name'), enabled: f.get('enabled') === '1',
-      target: { platform: f.get('platform'), classes: f.getAll('classes'), clients: f.getAll('clients').map(Number), agents: f.getAll('agents') },
+      target: { platform: f.get('platform'), classes: f.getAll('classes'), clients: f.getAll('clients').map(Number), agents: f.getAll('agents'), ...readTargetExtras(e.target, groups, agents) },
       schedule: { days: f.getAll('days').map(Number), start: f.get('start'), hours: Number(f.get('hours')) },
       options: { wake: f.get('wake') === '1', restore_point: f.get('restore_point') === '1', daytime: f.get('daytime') === '1', min_uptime: Number(f.get('min_uptime')) },
       reboot: { mode: f.get('reboot_mode'), delay: Number(f.get('reboot_delay')) },
-      approval: { auto_approve: cats.filter(([, v]) => v === 'approve').map(([k]) => k), auto_deny: cats.filter(([, v]) => v === 'deny').map(([k]) => k) },
+      approval: { auto_approve: cats.filter(([, v]) => v === 'approve').map(([k]) => k), auto_deny: cats.filter(([, v]) => v === 'deny').map(([k]) => k), defer_days: Number(f.get('defer_days')) || 0 },
     };
     const saved = isNew ? await api('POST', '/api/patch/policies', body) : await api('PUT', `/api/patch/policies/${id}`, body);
     toast('Patch policy saved');
@@ -3960,8 +4503,9 @@ Object.assign(ACTIONS, {
   'user-menu': (el) => popMenu(el, [
     { html: `<strong>${esc(state.user.username)}</strong> <span class="small muted">${esc(state.user.role)}</span>` },
     { label: 'Preferences', icon: '⚙', run: () => preferencesModal() },
-    { label: 'Change password', icon: '🔑', href: '#/settings' },
+    { label: 'My account, password & two-factor', icon: '🔑', href: '#/settings/account' },
     { label: 'API keys', icon: '🗝', run: () => apiKeysModal() },
+    { label: 'API reference', icon: '📘', href: '#/api' },
     { label: 'Technician app for Android', icon: '📱', run: () => phoneAppModal() },
     '-',
     { label: 'Sign out', icon: '⎋', run: () => ACTIONS.logout() },
@@ -4226,7 +4770,8 @@ async function pageMonitors(view) {
 }
 
 async function monitorModal(mon, d, onSaved) {
-  const [clients, scripts, agents] = await Promise.all([api('GET', '/api/clients'), api('GET', '/api/scripts'), api('GET', '/api/agents')]);
+  const [clients, scripts, agents, gi] = await Promise.all([api('GET', '/api/clients'), api('GET', '/api/scripts'), api('GET', '/api/agents'), api('GET', '/api/groups')]);
+  const devGroups = gi.groups;
   const v = mon || { name: '', type: 'service', enabled: true, severity: 'warning', target: { platform: 'any', clients: [], classes: [], agents: [] }, params: {}, actions: { max_fixes: 3 } };
   const groups = [...new Set(Object.values(d.types).map((t) => t.group))];
   const m = openModal(mon ? `Edit monitor: ${mon.name}` : 'New monitor', `<form id="mon-form">
@@ -4237,6 +4782,7 @@ async function monitorModal(mon, d, onSaved) {
       <div class="form-grid"><div class="field"><label>Platform</label><select name="platform">${[['any', 'All platforms'], ['windows', 'Windows'], ['linux', 'Linux'], ['macos', 'macOS'], ['android', 'Android'], ['pfsense', 'pfSense / OPNsense'], ['busybox', 'BusyBox / OpenWrt']].map(([k, l]) => `<option value="${k}" ${k === (v.target.platform || 'any') ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div class="field"><label>Device types (none = all)</label><div class="row">${Object.entries(CLASS_INFO).map(([k, [l]]) => `<label class="check"><input type="checkbox" name="cls-${k}" ${(v.target.classes || []).includes(k) ? 'checked' : ''}> ${esc(l)}</label>`).join('')}</div></div></div>
       <div class="field"><label>Clients (none = all)</label><div class="check-list">${clients.map((c) => `<label class="check"><input type="checkbox" name="cl-${c.id}" ${(v.target.clients || []).includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<span class="muted small">No clients</span>'}</div></div>
+      ${targetExtrasHtml(v.target, devGroups, agents)}
       <details ${v.target.agents?.length ? 'open' : ''}><summary class="small">Or pick specific devices (overrides the filters above)</summary><div class="check-list">${agents.map((a) => `<label class="check"><input type="checkbox" name="ag-${a.id}" ${(v.target.agents || []).includes(a.id) ? 'checked' : ''}> ${esc(a.hostname)}</label>`).join('')}</div></details>
       <h3 style="margin-top:14px">When it fails</h3>
       <div class="form-grid"><div class="field"><label>Alert severity</label><select name="severity">${d.severities.map((s) => `<option ${s === v.severity ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
@@ -4268,6 +4814,7 @@ async function monitorModal(mon, d, onSaved) {
       target: {
         platform: f.get('platform'), classes: Object.keys(CLASS_INFO).filter((k) => f.get(`cls-${k}`)),
         clients: clients.filter((c) => f.get(`cl-${c.id}`)).map((c) => c.id), agents: agents.filter((a) => f.get(`ag-${a.id}`)).map((a) => a.id),
+        ...readTargetExtras(e.target, devGroups, agents),
       },
       params: Object.fromEntries(d.types[type].p.map(([k]) => [k, f.get(`p-${k}`)])),
       actions: { fix_script_id: f.get('fix_script_id') || null, restart_service: !!f.get('restart_service'), ticket: !!f.get('ticket'), max_fixes: f.get('max_fixes') },
@@ -4664,10 +5211,5 @@ function rebootModal(a, mode = 'restart') {
 
 // ---------------- boot ----------------
 (async () => {
-  try {
-    state.user = await api('GET', '/api/me');
-    await loadPrefs();
-    renderShell();
-    router();
-  } catch { if (!state.user) renderLogin(); }
+  try { await startApp(); } catch { if (!state.user) renderLogin(); }
 })();

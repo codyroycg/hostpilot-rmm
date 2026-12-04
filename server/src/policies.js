@@ -3,6 +3,7 @@
 // and prints one line per rule:  P \t <rule key> \t pass|fail|fixed|error|na \t <detail>
 import { all, get, run, tx } from './db.js';
 import { HttpError } from './util.js';
+import { inGroups } from './groups.js';
 
 const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
 
@@ -273,6 +274,8 @@ export function cleanPolicy(b) {
     clients: (Array.isArray(t.clients) ? t.clients : []).map(Number).filter(Number.isInteger).slice(0, 500),
     classes: (Array.isArray(t.classes) ? t.classes : []).filter((c) => CLASSES.includes(c)),
     agents: (Array.isArray(t.agents) ? t.agents : []).map(String).filter((x) => /^[\w-]{1,64}$/.test(x)).slice(0, 5000),
+    groups: (Array.isArray(t.groups) ? t.groups : []).map(Number).filter((n) => Number.isInteger(n) && get('SELECT id FROM device_groups WHERE id=?', n)),
+    exclude: (Array.isArray(t.exclude) ? t.exclude : []).map(String).filter((x) => /^[\w-]{1,64}$/.test(x)).slice(0, 5000), // exceptions
   };
   if (!Array.isArray(b.rules) || !b.rules.length) throw new HttpError(400, 'Add at least one rule');
   const seen = new Map();
@@ -304,9 +307,11 @@ export function cleanPolicy(b) {
 // ---------- targeting ----------
 export function policyTargets(p) {
   const t = typeof p.target === 'string' ? JSON.parse(p.target) : p.target;
-  if (t.agents?.length) return all(`SELECT id, hostname, platform, device_class, client_id FROM agents WHERE id IN (${t.agents.map(() => '?').join(',')})`, ...t.agents);
-  return all('SELECT id, hostname, platform, device_class, client_id FROM agents').filter((a) =>
-    (t.platform === 'any' || a.platform === t.platform) && (!t.clients?.length || t.clients.includes(a.client_id)) && (!t.classes?.length || t.classes.includes(a.device_class || 'desktop')));
+  const ex = new Set(t.exclude || []);
+  if (t.agents?.length) return all(`SELECT id, hostname, platform, device_class, client_id FROM agents WHERE id IN (${t.agents.map(() => '?').join(',')})`, ...t.agents).filter((a) => !ex.has(a.id));
+  return all('SELECT id, hostname, platform, device_class, client_id FROM agents').filter((a) => !ex.has(a.id) &&
+    (t.platform === 'any' || a.platform === t.platform) && (!t.clients?.length || t.clients.includes(a.client_id)) && (!t.classes?.length || t.classes.includes(a.device_class || 'desktop'))
+    && inGroups(a, t.groups));
 }
 const appliesTo = (p, a) => policyTargets(p).some((x) => x.id === a.id);
 
