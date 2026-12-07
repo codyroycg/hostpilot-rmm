@@ -39,18 +39,6 @@ services:
     depends_on:
       - hostpilot
 
-  # Cloudflare Tunnel: reach HostPilot from the internet without opening ports.
-  # Set TUNNEL_TOKEN (from Cloudflare Zero Trust > Networks > Tunnels) in your
-  # stack variables, and point the tunnel's public hostname at http://hostpilot:8080.
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    restart: unless-stopped
-    command: tunnel --no-autoupdate run
-    environment:
-      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
-    depends_on:
-      - hostpilot
-
 volumes:
   hostpilot-data:
   caddy-data:
