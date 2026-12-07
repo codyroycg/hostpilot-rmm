@@ -130,9 +130,9 @@ route('POST', '/api/agent/enroll', (ctx) => {
   const id = uuid();
   const secret = randHex(32);
   tx(() => {
-    run(`INSERT INTO agents(id, client_id, secret_hash, hostname, platform, enrolled_at, last_seen, public_ip, want_inventory, site)
-         VALUES(?,?,?,?,?,?,?,?,1,?)`, id, t.client_id, sha256(secret), str(hostname, 255) || 'unknown', platform,
-    Date.now(), Date.now(), clientIp(ctx.req), t.site || null);
+    run(`INSERT INTO agents(id, client_id, secret_hash, hostname, platform, enrolled_at, last_seen, public_ip, want_inventory, site, added_by)
+         VALUES(?,?,?,?,?,?,?,?,1,?,?)`, id, t.client_id, sha256(secret), str(hostname, 255) || 'unknown', platform,
+    Date.now(), Date.now(), clientIp(ctx.req), t.site || null, t.created_by ?? null);
     run('UPDATE enroll_tokens SET uses=uses+1 WHERE token=?', t.token);
   });
   console.log(`[enroll] ${platform} agent ${hostname} (${id})`);

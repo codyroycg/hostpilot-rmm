@@ -233,6 +233,8 @@ addColumn('software', 'size', 'INTEGER');          // bytes on disk (as reported
 addColumn('software', 'installed_at', 'INTEGER');  // ms since epoch
 addColumn('software', 'location', 'TEXT');         // install folder / app bundle / package path // alert when it stops answering network scans // last restart that HostPilot didn't ask for (power loss, crash, someone pressed Restart)
 addColumn('enroll_tokens', 'site', 'TEXT');       // devices enrolled with this token get this site
+addColumn('enroll_tokens', 'created_by', 'INTEGER'); // user id: devices enrolled with this token count as added by that user
+addColumn('agents', 'added_by', 'INTEGER');        // user id of whoever made the install token (techs see the devices they added)
 addColumn('users', 'email', 'TEXT');
 addColumn('users', 'disabled', 'INTEGER DEFAULT 0');
 addColumn('users', 'totp_secret', 'TEXT');        // base32; 2FA is on when totp_on=1

@@ -63,7 +63,9 @@ function guard(fn) {
 function every(ms, fn) { state.timers.push(setInterval(guard(fn), ms)); }
 function clearTimers() { state.timers.forEach(clearInterval); state.timers = []; }
 
-const can = (role) => ({ viewer: 1, tech: 2, admin: 3 })[state.user?.role] >= ({ viewer: 1, tech: 2, admin: 3 })[role];
+// techs get every feature admins have, except managing HostPilot users (isAdmin: Settings → Users, audit log, single sign-on)
+const can = (role) => ({ viewer: 1, tech: 3, admin: 3 })[state.user?.role] >= ({ viewer: 1, tech: 2, admin: 3 })[role];
+const isAdmin = () => state.user?.role === 'admin';
 
 function fmtBytes(n) {
   if (n == null || isNaN(n)) return '—';
@@ -1808,7 +1810,7 @@ async function androidOverview(el, a) {
       ${kv('Connection', esc(m.connection))}${kv('Carrier', esc(m.carrier || m.sim))}
       ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}
       ${kv('Started', a.boot_time ? `${fmtDate(a.boot_time)} <span class="muted">(up ${fmtDur(Date.now() - a.boot_time)})</span>` : '')}
-      ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}
+      ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}${kv('Added by', a.added_by_name ? esc(a.added_by_name) : '<span class="muted">an admin (before tracking)</span>')}
       ${kv('Agent version', `<span class="mono">${esc(a.agent_version)}</span>${a.update_pending ? ' ' + badge('update available', 'info') : ''}`)}
       ${kv('Apps inventory', a.inventory_at ? fmtAgo(a.inventory_at) : 'pending')}
     </dl></div>
@@ -1934,7 +1936,7 @@ async function devOverview(el, a) {
     <div class="card"><h3>Network & agent</h3><dl class="kv">
       ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}
       ${kv('Booted', a.boot_time ? `${fmtDate(a.boot_time)} <span class="muted">(up ${fmtDur(Date.now() - a.boot_time)})</span>` : '')}
-      ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}
+      ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}${kv('Added by', a.added_by_name ? esc(a.added_by_name) : '<span class="muted">an admin (before tracking)</span>')}
       ${kv('Agent version', `<span class="mono">${esc(a.agent_version)}</span>${a.update_pending ? ' ' + badge('update pending', 'info') : ''}`)}
       ${a.autostart ? kv('Starts at boot', autostartCell(a.autostart)) : ''}
       ${kv('Inventory', a.inventory_at ? fmtAgo(a.inventory_at) : 'pending')}${kv('Device ID', `<span class="mono small">${esc(a.id)}</span>`)}
@@ -3311,7 +3313,7 @@ async function pageJobs(view) {
       ${pending.length ? `<div class="card flush" style="margin-bottom:14px"><h2 style="padding:12px 14px 0">Waiting for approval (${pending.length})</h2><div class="table-wrap"><table><thead><tr><th>Job</th><th>Requested by</th><th>Devices</th><th></th></tr></thead><tbody>
         ${pending.map((p) => `<tr><td><strong>${esc(p.name)}</strong><details><summary class="small muted">script</summary><pre class="out" style="max-height:200px">${esc(p.body)}</pre></details></td><td class="small">${esc(p.created_by)}<div class="muted">${fmtAgo(p.created_at)}</div></td>
           <td class="small">${p.devices}: ${p.hosts.map(esc).join(', ')}${p.devices > p.hosts.length ? '…' : ''}</td>
-          <td class="right nowrap">${can('admin') ? `<button class="btn sm primary" data-appr="${p.batch_id}" data-op="approve">Approve</button> <button class="btn sm danger" data-appr="${p.batch_id}" data-op="reject">Reject</button>` : '<span class="small muted">an admin approves</span>'}</td></tr>`).join('')}
+          <td class="right nowrap">${can('admin') ? `<button class="btn sm primary" data-appr="${p.batch_id}" data-op="approve">Approve</button> <button class="btn sm danger" data-appr="${p.batch_id}" data-op="reject">Reject</button>` : '<span class="small muted">someone else approves</span>'}</td></tr>`).join('')}
         </tbody></table></div></div>` : ''}
       ${jobsTable(jobs, { showHost: true })}`;
     $$('[data-appr]').forEach((b) => b.addEventListener('click', guard(async () => {
@@ -3376,7 +3378,9 @@ const SETTINGS_TABS = [['general', 'General'], ['email', 'Email & alerts'], ['se
 async function pageSettings(view, tab) {
   const admin = can('admin');
   tab = admin ? (SETTINGS_TABS.some(([k]) => k === tab) ? tab : 'general') : 'account';
-  const tabs = admin ? `<nav class="tabs">${SETTINGS_TABS.map(([k, l]) => `<a href="#/settings/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>` : '';
+  const hidden = isAdmin() ? [] : ['users', 'audit'];
+  if (hidden.includes(tab)) tab = 'general';
+  const tabs = admin ? `<nav class="tabs">${SETTINGS_TABS.filter(([k]) => !hidden.includes(k)).map(([k, l]) => `<a href="#/settings/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>` : '';
   view.innerHTML = `<div class="page-head"><h1>Settings</h1></div>${tabs}<div id="set-tab"></div>`;
   const el = $('#set-tab');
   if (tab === 'account') return settingsAccount(el);
@@ -3537,17 +3541,17 @@ function settingsSecurity(el, s, { num, txt, yesno, saveForm }) {
       ${yesno('allow_remote', 'Remote control (screen)', 'Allowed', 'Turned off for everyone')}
       ${yesno('allow_terminal', 'Terminal / remote shell', 'Allowed', 'Turned off for everyone')}
       ${yesno('allow_files', 'File transfer & file browser', 'Allowed', 'Turned off for everyone')}
-      <div class="form-grid">${num('approval_devices', 'Scripts on more than N devices need approval', 'A tech\'s job waits until an admin approves it; 0 = off. Scripts can also always require approval.')}
+      <div class="form-grid">${num('approval_devices', 'Scripts on more than N devices need approval', 'The job waits until an admin or another tech approves it; 0 = off. Scripts can also always require approval.')}
         ${num('audit_retention_days', 'Keep the audit log (days)', 'At least 30')}</div>
       <button class="btn primary">Save</button></form>
-    <form class="card" id="sso-form"><h2>Single sign-on (OpenID Connect)</h2>
+    ${isAdmin() ? `<form class="card" id="sso-form"><h2>Single sign-on (OpenID Connect)</h2>
       <p class="small muted">Microsoft Entra ID, Google Workspace, Okta, Authentik, Keycloak… Register HostPilot as a web app with redirect URI <code>${esc(location.origin)}/sso/callback</code>.</p>
       ${txt('oidc_issuer', 'Issuer URL', 'e.g. https://login.microsoftonline.com/&lt;tenant id&gt;/v2.0', 'https://…')}
       <div class="form-grid">${txt('oidc_client_id', 'Client ID')}${txt('oidc_client_secret', 'Client secret', '', '', 'password')}</div>
       <div class="form-grid">${txt('oidc_label', 'Button text', '', 'Sign in with Microsoft')}
         ${yesno('oidc_auto_create', 'Unknown people', 'Create an account for them', 'Refuse (an admin adds their email to a user first)')}
         <div class="field"><label>Role for new accounts</label><select name="oidc_default_role">${['viewer', 'tech', 'admin'].map((r) => `<option ${s.oidc_default_role === r ? 'selected' : ''}>${r}</option>`).join('')}</select></div></div>
-      <button class="btn primary">Save</button></form></div>`;
+      <button class="btn primary">Save</button></form>` : ''}</div>`;
   saveForm('sec-form'); saveForm('sso-form');
 }
 
@@ -3572,9 +3576,9 @@ async function settingsUsers(el) {
   const [users, clients, PERM, devices] = await Promise.all([api('GET', '/api/users'), api('GET', '/api/clients'), api('GET', '/api/permissions'), api('GET', '/api/agents')]);
   const cname = (id) => clients.find((c) => c.id === id)?.name || `#${id}`;
   const sees = (u) => {
-    if (u.role === 'admin' || (!u.scope?.length && !u.devices?.length)) return 'everything';
+    if (u.role === 'admin' || (u.role !== 'tech' && !u.scope?.length && !u.devices?.length)) return 'everything';
     const devs = (u.devices || []).map((id) => devices.find((d) => d.id === id)).filter(Boolean);
-    return [...(u.scope || []).map((id) => esc(cname(id))),
+    return [...(u.role === 'tech' ? ['devices they added'] : []), ...(u.scope || []).map((id) => esc(cname(id))),
       ...(devs.length > 3 ? [`${devs.length} devices`] : devs.map((d) => `<span class="mono">${esc(d.hostname)}</span>`))].join(', ') || 'nothing';
   };
   el.innerHTML = `<div class="card flush"><div class="row" style="justify-content:space-between;padding:12px 14px 0"><h2 style="margin:0">Users</h2><button class="btn sm primary" id="user-new">+ Add user</button></div>
@@ -3595,8 +3599,8 @@ async function settingsUsers(el) {
     const pending = formModal(isNew ? 'Add user' : `User ${u.username}`, `
       <div class="form-grid">${isNew ? '<div class="field"><label>Username</label><input name="username" required></div><div class="field"><label>Password (min 10)</label><input name="password" type="password" minlength="10" autocomplete="new-password" required></div>' : ''}
         <div class="field"><label>Email</label><input name="email" type="email" value="${esc(u.email || '')}"></div>
-        <div class="field"><label>Role</label><select name="role">${[['viewer', 'viewer: sees, changes nothing'], ['tech', 'tech: works on devices'], ['admin', 'admin: everything']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
-      <p class="small muted" style="margin:4px 0 8px">What this user sees: the devices of the clients ticked below, plus the single devices ticked under them. Nothing ticked in either list = everything. Admins always see everything.</p>
+        <div class="field"><label>Role</label><select name="role">${[['viewer', 'viewer: sees, changes nothing'], ['tech', 'tech: everything except users; sees the devices they added'], ['admin', 'admin: everything']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+      <p class="small muted" style="margin:4px 0 8px">What this user sees: the devices of the clients ticked below, plus the single devices ticked under them. Techs also always see the devices they added (installed with their own install token), and nothing ticked means only those. For viewers, nothing ticked = everything. Admins always see everything.</p>
       <div class="field"><label>Whole clients <span class="muted">(all their devices, tickets and contacts, now and later)</span></label><div class="checkgrid">${clients.map((c) => `<label class="check"><input type="checkbox" name="scope" data-multi="1" value="${c.id}" ${u.scope?.includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<span class="small muted">No clients yet</span>'}</div></div>
       <div class="field"><label>Single devices <span class="muted">(<span id="ud-count">${picked.size}</span> ticked; their tickets too)</span></label>
         <input type="search" id="ud-q" placeholder="Filter devices by name, client or OS…" style="margin-bottom:6px">

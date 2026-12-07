@@ -21,7 +21,7 @@ import { techSend, techRead, conversations, unreadSummary } from './chat.js';
 import { getTask, buildTask, baseName, supportsTask } from './task-catalog.js';
 import { normMac, isPrivateV4, wakeOnLan, agentWakeTarget } from './wol.js';
 import { createTransfer, getTransfer, receiveInto, sendFile, removeTransfer } from './transfers.js';
-import { inScope, scopeSql, userScope, userAccess, deviceInScope, agentScopeSql, clientSeenSql, requirePerm, permsFor, PERMS, newTotpSecret, verifyTotp, totpUri } from './security.js';
+import { inScope, scopeSql, userScope, userAccess, fleetBlocked, adminLike, visibleIds, visibleRows, agentIdSql, hideTarget, keepTarget, deviceInScope, agentScopeSql, clientSeenSql, requirePerm, permsFor, PERMS, newTotpSecret, verifyTotp, totpUri } from './security.js';
 import { sendMail, parseAddresses, mailQuietly } from './mailer.js';
 import { open as vaultOpen } from './vault.js';
 import { wakeAgent } from './jobs.js';
@@ -67,10 +67,21 @@ export function sessionUser(req) {
   return { id: s.id, username: s.username, role: s.role, ...userFields(s), needs_2fa_setup: !!getSettings().require_2fa && !s.totp_on && !s.sso_subject };
 }
 
+/**
+ * Signed in with at least this role. Techs pass 'admin' checks too: they get every feature except managing HostPilot
+ * users, which uses needOwner (admins only).
+ */
 export function need(ctx, role = 'viewer') {
   const u = ctx.user;
   if (!u) throw new HttpError(401, 'Not signed in');
-  if (ROLE_RANK[u.role] < ROLE_RANK[role]) throw new HttpError(403, `Requires ${role} role`);
+  const rank = role === 'admin' && u.role === 'tech' ? ROLE_RANK.admin : ROLE_RANK[u.role];
+  if (rank < ROLE_RANK[role]) throw new HttpError(403, `Requires ${role} role`);
+  return u;
+}
+/** Admins only: managing HostPilot users (and what can create them, like single sign-on), the audit log. */
+export function needOwner(ctx) {
+  const u = need(ctx);
+  if (u.role !== 'admin') throw new HttpError(403, 'Only admins can manage HostPilot users');
   return u;
 }
 
@@ -169,7 +180,7 @@ route('GET', '/api/me', (ctx) => {
   const u = need(ctx);
   const row = get('SELECT email, totp_on FROM users WHERE id=?', u.id) || {};
   const s = getSettings();
-  return { ...u, email: row.email || '', totp_on: !!row.totp_on, can: permsFor(u), limited: !!userAccess(u), require_2fa: !!s.require_2fa, approval_devices: s.approval_devices || 0 };
+  return { ...u, email: row.email || '', totp_on: !!row.totp_on, can: permsFor(u), limited: fleetBlocked(u), own_devices: u.role === 'tech', require_2fa: !!s.require_2fa, approval_devices: s.approval_devices || 0 };
 });
 route('PUT', '/api/me', (ctx) => {
   const u = need(ctx);
@@ -241,6 +252,7 @@ function presentAgent(a) {
 
 const AGENT_SELECT = `SELECT a.*, c.name AS client_name, ct.name AS contact_name, ct.email AS contact_email, ct.phone AS contact_phone,
   (SELECT p.hostname FROM agents p WHERE p.id=a.parent_id) AS parent_name,
+  (SELECT username FROM users WHERE id=a.added_by) AS added_by_name,
   (SELECT COUNT(*) FROM alerts al WHERE al.agent_id=a.id AND al.status IN ('open','ack')) AS open_alerts
   FROM agents a LEFT JOIN clients c ON c.id=a.client_id LEFT JOIN contacts ct ON ct.id=a.contact_id`;
 
@@ -258,7 +270,8 @@ route('GET', '/api/dashboard', (ctx) => {
   const now = Date.now();
   const since = now - 86400000;
   const s = getSettings();
-  const limited = !!userAccess(u);
+  const limited = fleetBlocked(u);
+  const seen = visibleIds(u); // null = every device
   const agents = all(`${AGENT_SELECT} WHERE ${agentScopeSql('a')}`).map(presentAgent);
   const online = agents.filter((a) => a.online);
   // the small device summary the dashboard lists use
@@ -431,8 +444,10 @@ route('GET', '/api/clients/:id', (ctx) => {
   if (!c || (!whole &&!get(`SELECT 1 FROM agents a WHERE a.client_id=? AND ${agentScopeSql('a')}`, c.id))) throw new HttpError(404, 'Client not found');
   c.devices = all(`${AGENT_SELECT} WHERE a.client_id=? AND ${agentScopeSql('a')} ORDER BY a.hostname COLLATE NOCASE`, c.id).map(presentAgent);
   c.limited = !whole;
+  // install tokens: techs see their own (devices installed with them count as theirs), all of them when given the whole client
+  const acc = userAccess(ctx.user);
   c.tokens = whole && ROLE_RANK[ctx.user.role] >= ROLE_RANK.tech
-    ? all('SELECT * FROM enroll_tokens WHERE client_id=? ORDER BY created_at DESC', c.id) : [];
+    ? all('SELECT * FROM enroll_tokens WHERE client_id=? ORDER BY created_at DESC', c.id).filter((t) => !acc || acc.clients.includes(c.id) || t.created_by === ctx.user.id) : [];
   c.server_url = publicUrl(ctx.req);
   c.android_agent = ANDROID_AGENT.available;
   c.contacts = all('SELECT * FROM contacts WHERE client_id=? ORDER BY name COLLATE NOCASE', c.id).map(pubContact);
@@ -454,6 +469,8 @@ route('DELETE', '/api/clients/:id', (ctx) => {
   const u = need(ctx, 'admin');
   const c = get('SELECT * FROM clients WHERE id=?', Number(ctx.params.id));
   if (!c || !inScope(c.id)) throw new HttpError(404, 'Client not found');
+  // a tech can't pull the client out from under devices they can't see
+  if (userAccess(u) && get(`SELECT 1 FROM agents a WHERE a.client_id=? AND NOT ${agentScopeSql('a')}`, c.id)) throw new HttpError(403, 'This client has devices other people added, so only an admin can delete it');
   run('DELETE FROM clients WHERE id=?', c.id);
   audit(u.username, 'client.delete', c.name);
   return { ok: true };
@@ -465,15 +482,18 @@ route('POST', '/api/clients/:id/tokens', (ctx) => {
   if (!c || !inScope(c.id)) throw new HttpError(404, 'Client not found');
   const days = clampInt(ctx.body.expires_days, 0, 3650, 30);
   const token = randHex(20);
-  run('INSERT INTO enroll_tokens(token, client_id, label, created_at, expires_at, site) VALUES(?,?,?,?,?,?)',
-    token, c.id, String(ctx.body.label || '').slice(0, 100), Date.now(), days ? Date.now() + days * 86400000 : null, String(ctx.body.site || '').trim().slice(0, 100) || null);
+  run('INSERT INTO enroll_tokens(token, client_id, label, created_at, expires_at, site, created_by) VALUES(?,?,?,?,?,?,?)',
+    token, c.id, String(ctx.body.label || '').slice(0, 100), Date.now(), days ? Date.now() + days * 86400000 : null, String(ctx.body.site || '').trim().slice(0, 100) || null, u.id);
   audit(u.username, 'token.create', `${c.name} (${days ? days + 'd' : 'no expiry'})`);
   return get('SELECT * FROM enroll_tokens WHERE token=?', token);
 });
 
 route('DELETE', '/api/tokens/:token', (ctx) => {
   const u = need(ctx, 'tech');
-  run('DELETE FROM enroll_tokens WHERE token=?', ctx.params.token);
+  const t = get('SELECT * FROM enroll_tokens WHERE token=?', String(ctx.params.token));
+  const acc = userAccess(u);
+  if (!t || (acc && !acc.clients.includes(t.client_id) && t.created_by !== u.id)) throw new HttpError(404, 'Token not found');
+  run('DELETE FROM enroll_tokens WHERE token=?', t.token);
   audit(u.username, 'token.revoke', ctx.params.token.slice(0, 8) + '…');
   return { ok: true };
 });
@@ -651,7 +671,7 @@ route('POST', '/api/jobs', (ctx) => {
   if (b.script_id) {
     script = get('SELECT * FROM scripts WHERE id=?', Number(b.script_id));
     if (!script) throw new HttpError(404, 'Script not found');
-    if (script.min_role === 'admin' && u.role !== 'admin') throw new HttpError(403, 'Only admins may run this script');
+    if (script.min_role === 'admin' && !adminLike(u)) throw new HttpError(403, 'Only admins may run this script');
     ({ name, shell, body, timeout } = script);
     scriptId = script.id;
     if (b.timeout) timeout = clampInt(b.timeout, 5, 86400, timeout);
@@ -689,6 +709,12 @@ route('POST', '/api/approvals/:batch/:action', (ctx) => {
   const { batch, action } = ctx.params;
   const jobs = all("SELECT id, agent_id, name, created_by FROM jobs WHERE batch_id=? AND status='pending_approval'", batch);
   if (!jobs.length) throw new HttpError(404, 'Nothing waiting for approval in this batch');
+  // techs approve others' requests, and only for devices they can all see
+  if (u.role !== 'admin') {
+    const seen = visibleIds(u);
+    if (seen && jobs.some((j) => !seen.has(j.agent_id))) throw new HttpError(404, 'Nothing waiting for approval in this batch');
+    if (action === 'approve' && jobs[0].created_by === u.username) throw new HttpError(403, 'Someone else has to approve your own request');
+  }
   if (action === 'approve') {
     run("UPDATE jobs SET status='queued', approved_by=?, created_at=? WHERE batch_id=? AND status='pending_approval'", u.username, Date.now(), batch);
     for (const j of jobs) wakeAgent(j.agent_id);
@@ -808,7 +834,7 @@ route('GET', '/api/scripts/:id', (ctx) => {
 route('POST', '/api/scripts', (ctx) => {
   const u = need(ctx, 'tech');
   const s = validateScript(ctx.body);
-  if (u.role !== 'admin') { s.min_role = 'tech'; s.needs_approval = 0; }   // only admins set run restrictions
+  if (!adminLike(u)) { s.min_role = 'tech'; s.needs_approval = 0; }   // only admins set run restrictions
   const r = run('INSERT INTO scripts(name, description, category, shell, body, timeout, created_by, updated_at, params, min_role, needs_approval) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
     s.name, s.description, s.category, s.shell, s.body, s.timeout, u.username, Date.now(), s.params, s.min_role, s.needs_approval);
   audit(u.username, 'script.create', s.name);
@@ -820,9 +846,9 @@ route('PUT', '/api/scripts/:id', (ctx) => {
   const old = get('SELECT * FROM scripts WHERE id=?', Number(ctx.params.id));
   if (!old) throw new HttpError(404, 'Script not found');
   // admin-only scripts (and their run rules) can only be changed by admins
-  if (u.role !== 'admin' && (old.min_role === 'admin' || old.needs_approval)) throw new HttpError(403, 'Only admins can change this script');
+  if (!adminLike(u) && (old.min_role === 'admin' || old.needs_approval)) throw new HttpError(403, 'Only admins can change this script');
   const s = validateScript(ctx.body);
-  if (u.role !== 'admin') { s.min_role = old.min_role || 'tech'; s.needs_approval = old.needs_approval || 0; }
+  if (!adminLike(u)) { s.min_role = old.min_role || 'tech'; s.needs_approval = old.needs_approval || 0; }
   // keep the previous version
   if (old.body !== s.body || old.shell !== s.shell || old.name !== s.name || (old.params || '[]') !== s.params) {
     run('INSERT INTO script_versions(script_id, name, shell, body, params, saved_by, saved_at) VALUES(?,?,?,?,?,?,?)',
@@ -844,7 +870,7 @@ route('DELETE', '/api/scripts/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const s = get('SELECT name, min_role, needs_approval FROM scripts WHERE id=?', Number(ctx.params.id));
   if (!s) throw new HttpError(404, 'Script not found');
-  if (u.role !== 'admin' && (s.min_role === 'admin' || s.needs_approval)) throw new HttpError(403, 'Only admins can delete this script');
+  if (!adminLike(u) && (s.min_role === 'admin' || s.needs_approval)) throw new HttpError(403, 'Only admins can delete this script');
   run('DELETE FROM scripts WHERE id=?', Number(ctx.params.id));
   audit(u.username, 'script.delete', s.name);
   return { ok: true };
@@ -857,6 +883,7 @@ function validateSchedule(b) {
   if (!script) throw new HttpError(400, 'Pick a script');
   if (!['all', 'client', 'agent', 'platform', 'group'].includes(b.target_type)) throw new HttpError(400, 'Bad target');
   if (b.target_type !== 'all' && !b.target_id) throw new HttpError(400, 'Pick a target');
+  if (b.target_type === 'agent' && !deviceInScope(String(b.target_id), get('SELECT client_id FROM agents WHERE id=?', String(b.target_id))?.client_id ?? null)) throw new HttpError(400, 'Pick a target');
   return {
     name: String(b.name || '').trim() || 'Scheduled task', script_id: script.id, target_type: b.target_type,
     target_id: b.target_type === 'all' ? null : String(b.target_id),
@@ -1015,6 +1042,8 @@ route('PUT', '/api/settings', (ctx) => {
   const u = need(ctx, 'admin');
   const b = { ...(ctx.body || {}) };
   for (const k of SECRET_SETTINGS) if (b[k] === '********') delete b[k];
+  // single sign-on can create accounts (with a role), so it's part of managing users: admins only
+  if (u.role !== 'admin') for (const k of Object.keys(b)) if (k.startsWith('oidc_')) delete b[k];
   if (b.server_url !== undefined) {
     const v = String(b.server_url || '').trim().replace(/\/+$/, '');
     let ok = !v;
@@ -1088,7 +1117,7 @@ function applyAccess(target, b) {
 const revokeAccess = (id) => { run('DELETE FROM sessions WHERE user_id=?', id); run('DELETE FROM mobile_devices WHERE user_id=?', id); run('DELETE FROM login_tickets WHERE user_id=?', id); };
 
 route('POST', '/api/users', (ctx) => {
-  const u = need(ctx, 'admin');
+  const u = needOwner(ctx);
   const { username, password, role } = ctx.body;
   if (!/^[\w.@-]{3,64}$/.test(username || '')) throw new HttpError(400, 'Username: 3-64 chars, letters/numbers/._@-');
   if (!password || password.length < 10) throw new HttpError(400, 'Password must be at least 10 characters');
@@ -1101,7 +1130,7 @@ route('POST', '/api/users', (ctx) => {
 });
 
 route('PUT', '/api/users/:id', (ctx) => {
-  const u = need(ctx, 'admin');
+  const u = needOwner(ctx);
   const target = get('SELECT * FROM users WHERE id=?', Number(ctx.params.id));
   if (!target) throw new HttpError(404, 'User not found');
   const { role, password } = ctx.body;
@@ -1134,7 +1163,7 @@ route('PUT', '/api/users/:id', (ctx) => {
 });
 
 route('DELETE', '/api/users/:id', (ctx) => {
-  const u = need(ctx, 'admin');
+  const u = needOwner(ctx);
   const target = get('SELECT * FROM users WHERE id=?', Number(ctx.params.id));
   if (!target) throw new HttpError(404, 'User not found');
   if (target.id === u.id) throw new HttpError(400, "You can't delete yourself");
@@ -1146,7 +1175,7 @@ route('DELETE', '/api/users/:id', (ctx) => {
 
 // ?q= user/action/detail text, ?action= prefix, ?days=, ?format=csv (everything matching, for export)
 route('GET', '/api/audit', (ctx) => {
-  need(ctx, 'admin');
+  needOwner(ctx);
   const where = ['1=1'], p = [];
   const q = String(ctx.query.get('q') || '').trim().slice(0, 100);
   if (q) { where.push('(username LIKE ? OR action LIKE ? OR detail LIKE ?)'); p.push(`%${q}%`, `%${q}%`, `%${q}%`); }
@@ -1333,7 +1362,8 @@ route('GET', '/api/chat/unread', (ctx) => { need(ctx); return unreadSummary(); }
 // ---------- policies (configuration baselines) ----------
 
 function policyCompliance(p) {
-  const targets = policyTargets(p);
+  const seen = visibleIds(); // techs: their devices only
+  const targets = policyTargets(p).filter((a) => !seen || seen.has(a.id));
   const ids = new Set(targets.map((a) => a.id));
   const rows = all('SELECT agent_id, status, checked_at FROM policy_results WHERE policy_id=?', p.id).filter((r) => ids.has(r.agent_id));
   const per = new Map();
@@ -1348,7 +1378,7 @@ function policyCompliance(p) {
   return { targets: targets.length, checked: per.size, compliant, non_compliant: per.size - compliant, not_checked: targets.length - per.size,
     fixed: [...per.values()].filter((s) => s.fixed).length };
 }
-const presentPolicy = (p) => ({ ...p, enabled: !!p.enabled, enforce: !!p.enforce, target: JSON.parse(p.target), rules: JSON.parse(p.rules) });
+const presentPolicy = (p) => ({ ...p, enabled: !!p.enabled, enforce: !!p.enforce, target: hideTarget(JSON.parse(p.target)), rules: JSON.parse(p.rules) });
 const loadPolicy = (id) => { const p = get('SELECT * FROM policies WHERE id=?', Number(id)); if (!p) throw new HttpError(404, 'Policy not found'); return p; };
 
 route('GET', '/api/policy-rules', (ctx) => { need(ctx); return ruleCatalog(); });
@@ -1361,7 +1391,8 @@ route('GET', '/api/policies', (ctx) => {
 route('GET', '/api/policies/:id', (ctx) => {
   need(ctx);
   const p = loadPolicy(ctx.params.id);
-  const targets = policyTargets(p);
+  const seen = visibleIds();
+  const targets = policyTargets(p).filter((a) => !seen || seen.has(a.id));
   const names = new Map(all('SELECT id, hostname, platform, last_seen, device_class FROM agents').map((a) => [a.id, a]));
   const results = all('SELECT agent_id, rule_key, status, detail, checked_at FROM policy_results WHERE policy_id=?', p.id);
   return {
@@ -1386,6 +1417,7 @@ route('PUT', '/api/policies/:id', (ctx) => {
   const u = need(ctx, 'admin');
   const old = loadPolicy(ctx.params.id);
   const v = cleanPolicy(ctx.body);
+  v.target = keepTarget(v.target, JSON.parse(old.target));
   run(`UPDATE policies SET name=?, description=?, enabled=?, enforce=?, interval_hours=?, target=?, rules=?, updated_at=? WHERE id=?`,
     v.name, v.description, v.enabled, v.enforce, v.interval_hours, JSON.stringify(v.target), JSON.stringify(v.rules), Date.now(), old.id);
   // results for rules that no longer exist would be misleading
@@ -1409,7 +1441,11 @@ route('POST', '/api/policies/:id/run', (ctx) => {
   const u = need(ctx, 'tech');
   requirePerm(u, 'scripts');
   const p = loadPolicy(ctx.params.id);
-  const r = runPolicy(p, u.username, ctx.body.agent_id ? [String(ctx.body.agent_id)] : null);
+  // a tech's "run now" only reaches the devices they can see
+  const seen = visibleIds(u);
+  let only = ctx.body.agent_id ? [String(ctx.body.agent_id)] : null;
+  if (seen) only = (only || [...seen]).filter((id) => seen.has(id));
+  const r = runPolicy(p, u.username, only);
   audit(u.username, 'policy.run', `${p.name} on ${r.created} device(s)`);
   return r;
 });
@@ -1454,8 +1490,8 @@ function networkArgs(b, partial) {
   if (!partial || b.name !== undefined) { out.name = String(b.name || '').trim().slice(0, 100); if (!out.name) throw new HttpError(400, 'Name is required'); }
   if (!partial || b.subnet !== undefined) out.subnet = normalizeCidr(b.subnet);
   if (!partial || b.probe_agent_id !== undefined) {
-    const a = get('SELECT id FROM agents WHERE id=?', String(b.probe_agent_id || ''));
-    if (!a) throw new HttpError(400, 'Pick a probe device');
+    const a = get('SELECT id, client_id FROM agents WHERE id=?', String(b.probe_agent_id || ''));
+    if (!a || !deviceInScope(a)) throw new HttpError(400, 'Pick a probe device');
     out.probe_agent_id = a.id;
   }
   if (b.client_id !== undefined) out.client_id = b.client_id ? Number(b.client_id) : null;
@@ -1662,7 +1698,7 @@ function cleanContact(b) {
 route('GET', '/api/contacts', (ctx) => {
   need(ctx);
   const cid = ctx.query.get('client_id');
-  return all(`SELECT ct.*, c.name AS client_name, (SELECT COUNT(*) FROM agents a WHERE a.contact_id=ct.id) AS devices FROM contacts ct
+  return all(`SELECT ct.*, c.name AS client_name, (SELECT COUNT(*) FROM agents a WHERE a.contact_id=ct.id AND ${agentScopeSql('a')}) AS devices FROM contacts ct
               LEFT JOIN clients c ON c.id=ct.client_id WHERE ${clientSeenSql('ct.client_id')} ${cid ? 'AND ct.client_id=?' : ''} ORDER BY ct.name COLLATE NOCASE`, ...(cid ? [Number(cid)] : [])).map(pubContact);
 });
 route('POST', '/api/contacts', (ctx) => {
@@ -1745,8 +1781,8 @@ route('PUT', '/api/roles/levels', (ctx) => {
 route('POST', '/api/roles/detect', (ctx) => {
   const u = need(ctx, 'tech');
   const ids = Array.isArray(ctx.body.agent_ids) ? ctx.body.agent_ids.map(String) : null;
-  const agents = (ids ? ids.map((id) => get('SELECT id, hostname, platform, last_seen FROM agents WHERE id=?', id)).filter(Boolean)
-    : all('SELECT id, hostname, platform, last_seen FROM agents')).filter(isOnline);
+  const agents = (ids ? ids.map((id) => get('SELECT id, hostname, platform, last_seen, client_id FROM agents WHERE id=?', id)).filter((a) => a && deviceInScope(a))
+    : all(`SELECT id, hostname, platform, last_seen, client_id FROM agents a WHERE ${agentScopeSql('a')}`)).filter(isOnline);
   const r = queueRoleDetect(agents, u.username);
   return { created: r.created, batch_id: r.batch_id };
 });
@@ -1764,8 +1800,8 @@ route('POST', '/api/patch/approvals', (ctx) => {
 });
 route('GET', '/api/patch/policies', (ctx) => {
   need(ctx);
-  return listPolicies().map((p) => ({ ...p, window: describeWindow(p),
-    devices: all('SELECT id, platform, client_id, device_class, patch_override FROM agents').filter((a) => effectivePolicy(a).policy?.id === p.id).length }));
+  return listPolicies().map((p) => ({ ...p, target: hideTarget(p.target), window: describeWindow(p),
+    devices: all(`SELECT id, platform, client_id, device_class, patch_override FROM agents a WHERE ${agentScopeSql('a')}`).filter((a) => effectivePolicy(a).policy?.id === p.id).length }));
 });
 route('POST', '/api/patch/policies', (ctx) => {
   const u = need(ctx, 'admin');
@@ -1774,17 +1810,20 @@ route('POST', '/api/patch/policies', (ctx) => {
   const r = run('INSERT INTO patch_policies(name, position, enabled, target, schedule, options, reboot, approval, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
     v.name, pos, v.enabled, JSON.stringify(v.target), JSON.stringify(v.schedule), JSON.stringify(v.options), JSON.stringify(v.reboot), JSON.stringify(v.approval), Date.now(), Date.now());
   audit(u.username, 'patch.policy.create', v.name);
-  return presentPatchPolicy(get('SELECT * FROM patch_policies WHERE id=?', r.lastInsertRowid));
+  const np = presentPatchPolicy(get('SELECT * FROM patch_policies WHERE id=?', r.lastInsertRowid));
+  return { ...np, target: hideTarget(np.target) };
 });
 route('PUT', '/api/patch/policies/:id', (ctx) => {
   const u = need(ctx, 'admin');
   const p = get('SELECT * FROM patch_policies WHERE id=?', Number(ctx.params.id));
   if (!p) throw new HttpError(404, 'Patch policy not found');
   const v = cleanPatchPolicy(ctx.body);
+  v.target = keepTarget(v.target, JSON.parse(p.target || '{}'));
   run('UPDATE patch_policies SET name=?, enabled=?, target=?, schedule=?, options=?, reboot=?, approval=?, updated_at=? WHERE id=?',
     v.name, v.enabled, JSON.stringify(v.target), JSON.stringify(v.schedule), JSON.stringify(v.options), JSON.stringify(v.reboot), JSON.stringify(v.approval), Date.now(), p.id);
   audit(u.username, 'patch.policy.update', v.name);
-  return presentPatchPolicy(get('SELECT * FROM patch_policies WHERE id=?', p.id));
+  const np = presentPatchPolicy(get('SELECT * FROM patch_policies WHERE id=?', p.id));
+  return { ...np, target: hideTarget(np.target) };
 });
 route('DELETE', '/api/patch/policies/:id', (ctx) => {
   const u = need(ctx, 'admin');
@@ -1835,7 +1874,7 @@ route('GET', '/api/reports/executive', (ctx) => {
   const client = cid ? get('SELECT id, name FROM clients WHERE id=?', cid) : null;
   if (cid && !client) throw new HttpError(404, 'Client not found');
   const s = getSettings();
-  const agents = all(`${AGENT_SELECT} ${cid ? 'WHERE a.client_id=?' : ''} ORDER BY a.hostname COLLATE NOCASE`, ...(cid ? [cid] : [])).map(presentAgent);
+  const agents = all(`${AGENT_SELECT} WHERE ${agentScopeSql('a')} ${cid ? 'AND a.client_id=?' : ''} ORDER BY a.hostname COLLATE NOCASE`, ...(cid ? [cid] : [])).map(presentAgent);
   const ids = new Set(agents.map((a) => a.id));
   const inSet = (rows) => rows.filter((r) => ids.has(r.agent_id));
   const since30 = Date.now() - 30 * 86400000;

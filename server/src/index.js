@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { match, readBody, sendJson } from './router.js';
 import { HttpError } from './util.js';
-import { runAs, deviceInScope, userAccess, limitedBlocked } from './security.js';
+import { runAs, deviceInScope, userAccess, fleetBlocked, limitedBlocked } from './security.js';
 import { get } from './db.js';
 import './db.js';
 import './agent-routes.js';
@@ -84,8 +84,8 @@ const server = http.createServer(async (req, res) => {
       const id = String(m.params.id || '');
       if (!deviceInScope(id, get('SELECT client_id FROM agents WHERE id=?', id)?.client_id ?? null, ctx.user)) throw new HttpError(404, 'Device not found');
     }
-    // fleet-wide features that can't be narrowed to some customers / devices: not for users limited to those
-    if (ctx.user && userAccess(ctx.user) && limitedBlocked(m.method, m.pattern)) {
+    // fleet-wide pages: not for viewers limited to some customers / devices (techs get them, with the device lists filtered)
+    if (ctx.user && fleetBlocked(ctx.user) && limitedBlocked(m.method, m.pattern)) {
       throw new HttpError(403, 'Not available to users limited to some clients or devices');
     }
     const result = await runAs(ctx.user, () => m.handler(ctx));

@@ -1,6 +1,7 @@
 // Role-based monitoring: devices report the server roles they run (domain controller, SQL, IIS, Docker…);
 // each role brings a monitor pack of services that are watched continuously and alert when they stop.
 import { all, get, run, getSettings, saveSettings } from './db.js';
+import { agentScopeSql } from './security.js';
 import { deviceEvent } from './history.js';
 
 /** id → pack. `group` drives the dashboard sections. Services are the candidates; a device watches the ones it has. */
@@ -75,7 +76,7 @@ export function roleDashboard(isOnline) {
   const levels = packLevels();
   const packs = Object.entries(PACKS).map(([id, p]) => ({ id, ...p, level: levels[id], devices: [], ok: 0, failed: 0, offline: 0, unknown: 0 }));
   const byId = new Map(packs.map((p) => [p.id, p]));
-  for (const a of all('SELECT id, hostname, platform, client_id, last_seen, roles, services, roles_at FROM agents')) {
+  for (const a of all(`SELECT id, hostname, platform, client_id, last_seen, roles, services, roles_at FROM agents a WHERE ${agentScopeSql('a')}`)) {
     const svc = new Map((() => { try { return JSON.parse(a.services || '[]'); } catch { return []; } })().map((s) => [s.name.toLowerCase(), s]));
     const online = isOnline(a);
     for (const r of agentRoles(a)) {
@@ -96,5 +97,5 @@ export function roleDashboard(isOnline) {
     p.success = total ? Math.round((p.ok / total) * 100) : null;
     p.devices.sort((x, y) => (x.state === 'failed' ? -1 : 0) - (y.state === 'failed' ? -1 : 0) || x.hostname.localeCompare(y.hostname));
   }
-  return { packs, levels: LEVELS, scanned: get('SELECT COUNT(*) AS n FROM agents WHERE roles_at IS NOT NULL').n, total: get('SELECT COUNT(*) AS n FROM agents').n };
+  return { packs, levels: LEVELS, scanned: get(`SELECT COUNT(*) AS n FROM agents a WHERE roles_at IS NOT NULL AND ${agentScopeSql('a')}`).n, total: get(`SELECT COUNT(*) AS n FROM agents a WHERE ${agentScopeSql('a')}`).n };
 }

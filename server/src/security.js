@@ -1,7 +1,7 @@
 // Who is asking, what they may see (customer and device scope) and do (per-action permissions), and two-factor sign-in (TOTP).
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { getSettings } from './db.js';
+import { getSettings, get } from './db.js';
 import { HttpError } from './util.js';
 
 // ---------- the current request's user (set in index.js for every API request) ----------
@@ -13,17 +13,28 @@ const parse = (v, d) => { try { return v ? JSON.parse(v) : d; } catch { return d
 
 // A user can be limited to whole customers (scope: client ids) and/or to single devices (devices: agent ids).
 // They see the devices of their customers plus the devices picked one by one; with neither set they see everything.
+// Techs always see the devices they added themselves (enrolled with an install token they made) plus what an admin
+// gave them; they see every client and its client-wide records, and every fleet-wide page with the lists in it filtered.
 // Admins always see everything.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const listOf = (v) => { const x = Array.isArray(v) ? v : parse(v, null); return Array.isArray(x) ? x : []; };
 
-/** { clients: [ids], devices: [ids] } the user is limited to, or null when they see everything. */
+/**
+ * What the user is limited to, or null when they see everything:
+ * { clients: [ids] whose devices they see, devices: [ids] picked one by one, owner: user id whose added devices they
+ *   see (techs), allClients: client-wide records of every client (techs) }.
+ */
 export function userAccess(u = currentUser()) {
   if (!u || u.role === 'admin') return null;
   const clients = listOf(u.scope).map(Number).filter(Number.isInteger);
   const devices = listOf(u.devices).map((d) => String(d).toLowerCase()).filter((d) => UUID.test(d));
-  return clients.length || devices.length ? { clients, devices } : null;
+  if (u.role === 'tech' && Number.isInteger(Number(u.id))) return { clients, devices, owner: Number(u.id), allClients: true };
+  return clients.length || devices.length ? { clients, devices, owner: null, allClients: false } : null;
 }
+/** Users kept off the fleet-wide pages: viewers limited to some clients / devices (techs get them, filtered). */
+export const fleetBlocked = (u = currentUser()) => { const s = userAccess(u); return !!s && !s.allClients; };
+/** Techs and admins: every feature except managing HostPilot users. */
+export const adminLike = (u) => !!u && (u.role === 'admin' || u.role === 'tech');
 /** Client ids of whole customers the user is limited to, or null for all. */
 export function userScope(u = currentUser()) {
   const s = userAccess(u);
@@ -36,12 +47,13 @@ export function userScope(u = currentUser()) {
  */
 export function inScope(clientId, u = currentUser()) {
   const s = userAccess(u);
-  return !s || (clientId != null && s.clients.includes(Number(clientId)));
+  return !s || s.allClients || (clientId != null && s.clients.includes(Number(clientId)));
 }
 /** SQL condition: a client-id column within the user's whole-customer access (ids are integers, safe to inline). */
 export function scopeSql(col, u = currentUser()) {
   const s = userAccess(u);
-  return s ? (s.clients.length ? `${col} IN (${s.clients.join(',')})` : '0=1') : '1=1';
+  if (!s || s.allClients) return '1=1';
+  return s.clients.length ? `${col} IN (${s.clients.join(',')})` : '0=1';
 }
 
 /** May the user see this device? Pass the agent row (id, client_id) or an id and its client id. */
@@ -50,7 +62,36 @@ export function deviceInScope(agent, clientId, u = currentUser()) {
   if (!s) return true;
   const id = typeof agent === 'object' && agent ? agent.id : agent;
   const cid = typeof agent === 'object' && agent ? agent.client_id : clientId;
-  return (cid != null && s.clients.includes(Number(cid))) || (id != null && s.devices.includes(String(id).toLowerCase()));
+  if ((cid != null && s.clients.includes(Number(cid))) || (id != null && s.devices.includes(String(id).toLowerCase()))) return true;
+  if (!s.owner || id == null) return false;
+  const by = typeof agent === 'object' && agent && 'added_by' in agent ? agent.added_by : get('SELECT added_by FROM agents WHERE id=?', String(id))?.added_by;
+  return by != null && Number(by) === s.owner;
+}
+/** Set of agent ids the user may see, or null for all. */
+export function visibleIds(u = currentUser()) {
+  if (!userAccess(u)) return null;
+  return new Set(JSON.parse(get(`SELECT json_group_array(a.id) AS ids FROM agents a WHERE ${agentScopeSql('a', u)}`).ids));
+}
+/**
+ * Shared targets (policies, monitors, patch policies) list devices by id in target.agents / target.exclude.
+ * hideTarget: what a limited user is shown (only their devices). keepTarget: on their save, the devices they couldn't
+ * see stay as they were (they never saw them, so they can't have meant to remove them).
+ */
+export function hideTarget(t, u = currentUser()) {
+  const seen = visibleIds(u);
+  if (!seen || !t || typeof t !== 'object') return t;
+  return { ...t, agents: (t.agents || []).filter((id) => seen.has(id)), exclude: (t.exclude || []).filter((id) => seen.has(id)) };
+}
+export function keepTarget(t, old, u = currentUser()) {
+  const seen = visibleIds(u);
+  if (!seen || !t || !old) return t;
+  const merge = (now, before) => [...new Set([...(now || []).filter((id) => seen.has(id)), ...(before || []).filter((id) => !seen.has(id))])];
+  return { ...t, agents: merge(t.agents, old.agents), exclude: merge(t.exclude, old.exclude) };
+}
+/** Filter rows to the devices the user may see; key = the field holding the agent id. */
+export function visibleRows(rows, key = 'id', u = currentUser()) {
+  const ok = visibleIds(u);
+  return ok ? rows.filter((r) => ok.has(r[key])) : rows;
 }
 /** SQL condition on an agents table alias (default "a"): the devices the user may see. Ids are validated, safe to inline. */
 export function agentScopeSql(alias = 'a', u = currentUser()) {
@@ -59,21 +100,39 @@ export function agentScopeSql(alias = 'a', u = currentUser()) {
   const parts = [];
   if (s.clients.length) parts.push(`${alias}.client_id IN (${s.clients.join(',')})`);
   if (s.devices.length) parts.push(`lower(${alias}.id) IN (${s.devices.map((d) => `'${d}'`).join(',')})`);
-  return `(${parts.join(' OR ')})`;
+  if (s.owner) parts.push(`${alias}.added_by = ${s.owner}`);
+  return parts.length ? `(${parts.join(' OR ')})` : '0=1';
 }
 /** SQL condition on a column holding an agent id (jobs.agent_id, tickets.agent_id…), for the device-picked part only. */
 export function deviceIdSql(col, u = currentUser()) {
   const s = userAccess(u);
   if (!s) return '1=1';
-  return s.devices.length ? `lower(${col}) IN (${s.devices.map((d) => `'${d}'`).join(',')})` : '0=1';
+  const parts = [];
+  if (s.devices.length) parts.push(`lower(${col}) IN (${s.devices.map((d) => `'${d}'`).join(',')})`);
+  if (s.owner) parts.push(`${col} IN (SELECT id FROM agents WHERE added_by = ${s.owner})`);
+  return parts.length ? `(${parts.join(' OR ')})` : '0=1';
 }
+/** SQL condition on a column holding an agent id: that device is one the user may see (any reason). */
+export function agentIdSql(col, u = currentUser()) {
+  if (!userAccess(u)) return '1=1';
+  return `${col} IN (SELECT a.id FROM agents a WHERE ${agentScopeSql('a', u)})`;
+}
+/**
+ * Records that belong to a client and optionally one of its devices (tickets, docs, passwords): with a device they
+ * follow the device, without one they follow the client.
+ */
+export function recordSql(clientCol, agentCol, u = currentUser()) {
+  if (!userAccess(u)) return '1=1';
+  return `(CASE WHEN ${agentCol} IS NULL THEN ${scopeSql(clientCol, u)} ELSE ${agentIdSql(agentCol, u)} END)`;
+}
+export const recordSeen = (clientId, agentId, u = currentUser()) => (agentId ? deviceInScope(agentId, get('SELECT client_id FROM agents WHERE id=?', String(agentId))?.client_id ?? null, u) : inScope(clientId, u));
 /**
  * SQL condition: clients the user can see at all, i.e. their whole customers plus the clients of devices picked one by
  * one (those show in lists and searches, with only the picked devices).
  */
 export function clientSeenSql(col, u = currentUser()) {
   const s = userAccess(u);
-  if (!s) return '1=1';
+  if (!s || s.allClients) return '1=1';
   return `(${scopeSql(col, u)} OR ${col} IN (SELECT a.client_id FROM agents a WHERE a.client_id IS NOT NULL AND ${deviceIdSql('a.id', u)}))`;
 }
 

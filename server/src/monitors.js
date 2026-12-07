@@ -2,6 +2,7 @@
 // alert (optionally a ticket) and can run a fix (restart the service, or any library script) automatically.
 // Conditions are checked on the server from check-in data, or on the device by a small script (process, port, event log, script).
 import { all, get, run, audit } from './db.js';
+import { visibleIds, hideTarget } from './security.js';
 import { HttpError } from './util.js';
 import { queueJobs, isPolling } from './jobs.js';
 import { buildTask } from './task-catalog.js';
@@ -419,11 +420,12 @@ export function ingestMonitorCheck(j) {
 /** Status per monitor for the Monitors page. */
 export function monitorOverview() {
   const states = all('SELECT ms.*, a.hostname FROM monitor_state ms JOIN agents a ON a.id=ms.agent_id');
+  const seen = visibleIds(); // techs: only their devices
   return listMonitors().map((m) => {
-    const targets = monitorTargets(m);
+    const targets = monitorTargets(m).filter((a) => !seen || seen.has(a.id));
     const st = states.filter((s) => s.monitor_id === m.id && targets.some((x) => x.id === s.agent_id));
     return {
-      ...m, targets: targets.length, failing: st.filter((s) => s.state === 'fail').length, ok: st.filter((s) => s.state === 'ok').length,
+      ...m, target: hideTarget(m.target), targets: targets.length, failing: st.filter((s) => s.state === 'fail').length, ok: st.filter((s) => s.state === 'ok').length,
       devices: targets.map((a) => {
         const s = st.find((x) => x.agent_id === a.id);
         return { id: a.id, hostname: a.hostname, platform: a.platform, state: s?.state || 'waiting', detail: s?.detail || '', since: s?.since || null, checked_at: s?.checked_at || null, remediations: s?.remediations || 0, remediated_at: s?.remediated_at || null };

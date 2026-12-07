@@ -8,7 +8,7 @@ import { STATUSES, PRIORITIES, createTicket, addComment, updateTicket, listTicke
 import { TYPES, SEVERITIES, TEMPLATES, cleanMonitor, monitorOverview, deleteMonitor, presentMonitor } from './monitors.js';
 import { seal, open } from './vault.js';
 import { checkWarranty } from './tasks.js';
-import { userAccess, inScope, deviceInScope, scopeSql, agentScopeSql } from './security.js';
+import { userAccess, inScope, deviceInScope, recordSql, recordSeen, keepTarget, hideTarget, visibleIds, agentIdSql, agentScopeSql } from './security.js';
 
 const ROLE_RANK = { viewer: 1, tech: 2, admin: 3 };
 const optInt = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
@@ -92,14 +92,17 @@ function saveMonitor(ctx, id) {
   if (id) {
     const m = get('SELECT * FROM monitors WHERE id=?', Number(id));
     if (!m) throw new HttpError(404, 'Monitor not found');
+    v.target = JSON.stringify(keepTarget(JSON.parse(v.target), JSON.parse(m.target || '{}'))); // a tech's save keeps devices they can't see
     run('UPDATE monitors SET name=?, type=?, enabled=?, severity=?, target=?, params=?, actions=?, updated_at=? WHERE id=?', v.name, v.type, v.enabled, v.severity, v.target, v.params, v.actions, t, m.id);
     // condition or targets changed: start fresh (open alerts close, devices are re-checked)
-    if (m.type !== v.type || m.params !== v.params || m.target !== v.target || !v.enabled) {
+    const norm = (s) => { const x = JSON.parse(s || '{}'); for (const k of ['agents', 'exclude']) if (Array.isArray(x[k])) x[k] = [...x[k]].sort(); return JSON.stringify(x); };
+    if (m.type !== v.type || m.params !== v.params || norm(m.target) !== norm(v.target) || !v.enabled) {
       run("UPDATE alerts SET status='resolved', resolved_at=?, updated_at=? WHERE type=? AND status IN ('open','ack')", t, t, `monitor:${m.id}`);
       run('DELETE FROM monitor_state WHERE monitor_id=?', m.id);
     }
     audit(u.username, 'monitor.update', v.name);
-    return presentMonitor(get('SELECT * FROM monitors WHERE id=?', m.id));
+    const pm = presentMonitor(get('SELECT * FROM monitors WHERE id=?', m.id));
+    return { ...pm, target: hideTarget(pm.target) };
   }
   const r = run('INSERT INTO monitors(name, type, enabled, severity, target, params, actions, created_by, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
     v.name, v.type, v.enabled, v.severity, v.target, v.params, v.actions, u.username, t, t);
@@ -111,7 +114,7 @@ route('PUT', '/api/monitors/:id', (ctx) => saveMonitor(ctx, ctx.params.id));
 route('DELETE', '/api/monitors/:id', (ctx) => { const u = need(ctx, 'admin'); deleteMonitor(ctx.params.id, u.username); return { ok: true }; });
 route('POST', '/api/monitors/:id/check', (ctx) => {
   need(ctx, 'tech');
-  run('UPDATE monitor_state SET last_job_at=NULL WHERE monitor_id=?', Number(ctx.params.id));
+  run(`UPDATE monitor_state SET last_job_at=NULL WHERE monitor_id=? AND ${agentIdSql('agent_id')}`, Number(ctx.params.id));
   return { ok: true };
 });
 
@@ -123,9 +126,8 @@ const presentDoc = (d) => ({ ...d, agent_ids: (() => { try { return JSON.parse(d
 const docAgentSeen = (id) => { const a = get('SELECT id, client_id FROM agents WHERE id=?', id); return !!a && deviceInScope(a); };
 function docVisible(d) {
   if (!userAccess()) return true;
-  if (d.client_id != null && inScope(d.client_id)) return true;
-  if (d.agent_ids.some(docAgentSeen)) return true;
-  return d.client_id == null && !d.agent_ids.length;
+  if (d.agent_ids.length) return d.agent_ids.some(docAgentSeen); // device articles follow their devices
+  return d.client_id == null || inScope(d.client_id);
 }
 /** May the user write an article with these targets? (limited users: only within what they see) */
 function checkDocTarget(v) {
@@ -137,7 +139,7 @@ function checkDocTarget(v) {
   if (v.client_id != null && !inScope(v.client_id) && !agents.some((id) => get('SELECT client_id FROM agents WHERE id=?', id)?.client_id === v.client_id)) {
     throw new HttpError(404, 'Client not found');
   }
-  if (v.client_id == null && !agents.length) throw new HttpError(403, 'Only users who see every client can write general articles');
+  if (v.client_id == null && !agents.length && !userAccess().allClients) throw new HttpError(403, 'Only users who see every client can write general articles');
 }
 route('GET', '/api/docs', (ctx) => {
   need(ctx);
@@ -200,11 +202,11 @@ route('DELETE', '/api/docs/:id', (ctx) => {
 const CRED_SELECT = `SELECT cr.id, cr.client_id, cr.agent_id, cr.name, cr.username, cr.url, cr.notes, cr.updated_by, cr.created_at, cr.updated_at,
   cr.secret IS NOT NULL AS has_secret, c.name AS client_name, a.hostname FROM credentials cr LEFT JOIN clients c ON c.id=cr.client_id LEFT JOIN agents a ON a.id=cr.agent_id`;
 // users limited to some clients / devices: passwords of their whole clients, plus those attached to devices they can see
-const credSeen = (c) => inScope(c.client_id) || (!!c.agent_id && deviceInScope(c.agent_id, get('SELECT client_id FROM agents WHERE id=?', c.agent_id)?.client_id ?? null));
+const credSeen = (c) => recordSeen(c.client_id, c.agent_id);
 route('GET', '/api/credentials', (ctx) => {
   need(ctx, 'tech');
   const cid = ctx.query.get('client_id'), aid = ctx.query.get('agent_id');
-  const where = [`(${scopeSql('cr.client_id')} OR (a.id IS NOT NULL AND ${agentScopeSql('a')}))`], p = [];
+  const where = [recordSql('cr.client_id', 'cr.agent_id')], p = [];
   if (cid) { where.push('cr.client_id=?'); p.push(Number(cid)); }
   if (aid) { where.push('cr.agent_id=?'); p.push(String(aid)); }
   return all(`${CRED_SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY c.name, cr.name COLLATE NOCASE`, ...p).map((c) => ({ ...c, has_secret: !!c.has_secret }));
@@ -281,7 +283,7 @@ route('GET', '/api/warranty', (ctx) => {
   need(ctx);
   const today = Date.parse(new Date().toISOString().slice(0, 10));
   return all(`SELECT a.id, a.hostname, a.platform, a.device_class, a.manufacturer, a.model, a.serial, a.purchase_date, a.warranty_end, a.warranty_note,
-                a.enrolled_at, a.last_seen, c.name AS client_name, a.client_id FROM agents a LEFT JOIN clients c ON c.id=a.client_id ORDER BY a.hostname COLLATE NOCASE`).map((a) => {
+                a.enrolled_at, a.last_seen, c.name AS client_name, a.client_id FROM agents a LEFT JOIN clients c ON c.id=a.client_id WHERE ${agentScopeSql('a')} ORDER BY a.hostname COLLATE NOCASE`).map((a) => {
     const days = a.warranty_end ? Math.round((Date.parse(a.warranty_end) - today) / 86400000) : null;
     const age = a.purchase_date ? Math.floor((today - Date.parse(a.purchase_date)) / (365.25 * 86400000) * 10) / 10 : null;
     return { ...a, days_left: days, age_years: age, status: days == null ? 'unknown' : days < 0 ? 'expired' : days <= 90 ? 'expiring' : 'active', lookup_url: warrantyLookup(a.manufacturer, a.serial) };
@@ -296,7 +298,7 @@ route('POST', '/api/warranty/import', (ctx) => {
     const key = String(r.serial || r.hostname || '').trim();
     if (!key) continue;
     // every device with that serial (a reinstalled machine can be enrolled twice) or that hostname
-    const matches = all('SELECT id FROM agents WHERE (lower(serial)=lower(?) AND length(serial) > 3) OR lower(hostname)=lower(?)', key, key);
+    const matches = all(`SELECT id FROM agents a WHERE ((lower(serial)=lower(?) AND length(serial) > 3) OR lower(hostname)=lower(?)) AND ${agentScopeSql('a')}`, key, key);
     if (!matches.length) { unmatched.push(key); continue; }
     const w = date(r.warranty_end), p = date(r.purchase_date);
     for (const a of matches) {

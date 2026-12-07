@@ -390,14 +390,25 @@ All of these are under **Settings** in the console.
   - **Second factor:** SSO users get theirs from the identity provider.
 - **Who sees and does what (Settings → Users):**
   - **Role:** viewer, tech or admin.
-  - **Whole clients:** limits a user to some customers. Everything of other customers simply doesn't exist for them: devices, alerts, tickets, jobs, search and dashboard.
+    - **Viewer:** sees, changes nothing.
+    - **Tech:** every feature except managing HostPilot users. Techs can't add, edit or remove users, open the audit log, or change single sign-on. Everything else is theirs, including Settings, policies, patching, monitors, schedules, admins-only scripts and approving other people's jobs.
+    - **Admin:** everything.
+  - **Techs see the devices they added:** a device belongs to whoever made the install token it was installed with. Each tech's client page shows only their own install tokens.
+    - A tech sees every client and its client-wide tickets, contacts and documents.
+    - Of the devices, a tech sees only their own, plus any an admin ticks for them (below).
+    - Tickets, documents and vault passwords attached to a device follow that device.
+    - Devices installed before this existed, or with an admin's token, show to admins only until an admin ticks them for a tech. A device's overview shows who added it.
+  - **Shared setup:** policies, patch policies, monitors, schedules, groups and Settings are shared. A tech changing one changes it for every device.
+    - Inside those pages, a tech only sees their own devices.
+    - Saving keeps the devices they can't see.
+    - "Run now" on a policy or monitor only reaches their devices.  - **Whole clients:** limits a user to some customers. Everything of other customers simply doesn't exist for them: devices, alerts, tickets, jobs, search and dashboard.
   - **Single devices:** tick individual devices (with a filter box) to give a user just those. They see the tickets, alerts, jobs, chats, screenshots, documents and vault passwords of those devices. Their clients show in the client list with only those devices. Client-wide things stay hidden: client tickets, enrollment tokens, adding contacts.
-  - **Both together:** the user sees the union. Nothing ticked in either list means everything. Admins always see everything.
-  - **Fleet-wide pages:** a user limited in either way doesn't get pages that span every customer: Patch manager, Monitors, Role monitoring, Policies, Automation (schedules), Network scans, Warranty and Reports. The menu hides them and the server refuses them.
+  - **Both together:** the user sees the union. For viewers, nothing ticked in either list means everything; for techs it means only the devices they added. Admins always see everything.
+  - **Fleet-wide pages:** a viewer limited in either way doesn't get pages that span every customer: Patch manager, Monitors, Role monitoring, Policies, Automation (schedules), Network scans, Warranty and Reports. The menu hides them and the server refuses them.
   - **Per-action permissions for a tech:** remote control, terminal, file transfer, running scripts, and changing policies, monitors, groups and schedules.
   - **Fleet-wide switches:** under Security, these turn remote control, terminal or file transfer off for everybody.
 - **Disable account:** signs the user out everywhere at once and stops their API keys. Their history stays readable.
-- **Approvals:** a tech's script waits for an admin when it is marked *needs approval*, or when it targets more devices than the limit under Security. Admins with an email address are told.
+- **Approvals:** a tech's script waits when it is marked *needs approval*, or when it targets more devices than the limit under Security. An admin or another tech who can see all its devices approves it, never the person who asked. Admins with an email address are told.
 - **Audit log (Settings → Audit log):** filter it and export it to CSV. It is kept 365 days unless changed under Security.
 
 ## Alerts, email and routing

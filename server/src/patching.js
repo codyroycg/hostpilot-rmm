@@ -1,6 +1,7 @@
 // Patch manager: ordered patch policies (targets, maintenance window, reboot behaviour, automatic approvals),
 // a fleet-wide approval list, per-device overrides, and the scheduler that installs approved updates in the window.
 import { all, get, run, getSettings, audit } from './db.js';
+import { visibleIds, agentScopeSql } from './security.js';
 import { HttpError } from './util.js';
 import { queueJobs, isPolling } from './jobs.js';
 import { buildTask } from './task-catalog.js';
@@ -141,7 +142,8 @@ const AGENT_COLS = 'id, hostname, platform, client_id, device_class, last_seen, 
 /** Every pending update in the fleet, grouped by update, with its approval state per device. */
 export function approvalQueue() {
   const policies = listPolicies(), manual = manualApprovals();
-  const agents = new Map(all(`SELECT ${AGENT_COLS} FROM agents`).map((a) => [a.id, { ...a, eff: effectivePolicy(a, policies).policy }]));
+  const seen = visibleIds(); // techs: only their devices count
+  const agents = new Map(all(`SELECT ${AGENT_COLS} FROM agents`).filter((a) => !seen || seen.has(a.id)).map((a) => [a.id, { ...a, eff: effectivePolicy(a, policies).policy }]));
   const byKey = new Map();
   for (const u of all('SELECT agent_id, uid, kb, title, severity, category, size FROM updates')) {
     const a = agents.get(u.agent_id);
@@ -171,7 +173,7 @@ export function patchDevices() {
   const busy = new Map(all("SELECT agent_id, task FROM jobs WHERE task IN ('updates.scan','updates.install') AND status IN ('queued','running')").map((j) => [j.agent_id, j.task]));
   return all(`SELECT a.id, a.hostname, a.platform, a.client_id, a.device_class, a.last_seen, a.os_name, a.patch_override, a.updates_checked_at,
                 a.pending_updates, a.security_updates, a.reboot_required, a.wsus, c.name AS client_name
-              FROM agents a LEFT JOIN clients c ON c.id=a.client_id ORDER BY a.hostname COLLATE NOCASE`).map((a) => {
+              FROM agents a LEFT JOIN clients c ON c.id=a.client_id WHERE ${agentScopeSql('a')} ORDER BY a.hostname COLLATE NOCASE`).map((a) => {
     const eff = effectivePolicy(a, policies);
     const counts = { approved: 0, denied: 0, pending: 0 };
     for (const u of ups.get(a.id) || []) counts[approvalFor(u, a.platform, eff.policy, manual).status]++;
