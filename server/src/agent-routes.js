@@ -284,15 +284,32 @@ route('POST', '/api/agent/inventory', (ctx) => {
   const a = authAgent(ctx);
   let sw = [];
   if (Array.isArray(ctx.body.software)) {
-    sw = ctx.body.software;
+    sw = ctx.body.software;   // [{name, version, publisher, size?, installed?, location?}]
   } else if (ctx.body.software_b64) {
-    sw = b64(ctx.body.software_b64).split('\n').filter(Boolean).map((l) => {
-      const [name, version, publisher] = l.split('\t');
-      return { name, version, publisher };
-    });
+    sw = parseSoftwareLines(b64(ctx.body.software_b64));
   }
   return saveSoftware(a, sw);
 });
+
+/** "name<TAB>version<TAB>publisher[<TAB>size bytes<TAB>installed<TAB>location]" per line (older agents send only the first three) */
+export const parseSoftwareLines = (text) => String(text).split('\n').filter(Boolean).map((l) => {
+  const [name, version, publisher, size, installed, location] = l.replace(/\r$/, '').split('\t');
+  return { name, version, publisher, size, installed, location };
+});
+
+/** install dates arrive as epoch seconds / ms, YYYYMMDD (Windows registry) or ISO text */
+export function installedAt(v) {
+  if (v == null || v === '') return null;
+  const s = String(v).trim();
+  let t = null;
+  if (/^\d{8}$/.test(s)) t = Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8));
+  else if (/^\d{9,10}$/.test(s)) t = Number(s) * 1000;
+  else if (/^\d{12,13}$/.test(s)) t = Number(s);
+  else { const p = Date.parse(s); t = Number.isFinite(p) ? p : null; }
+  // plausible range only (1990 … a day from now)
+  return t && t > 631152000000 && t < Date.now() + 86400000 ? t : null;
+}
+const sizeOf = (v) => { const n = Math.round(Number(v)); return Number.isFinite(n) && n > 0 && n < 2 ** 50 ? n : null; };
 
 function saveSoftware(a, sw) {
   try { recordSoftwareChanges(a.id, sw.slice(0, 20000)); } catch (e) { console.error('[history]', e); }
@@ -300,7 +317,8 @@ function saveSoftware(a, sw) {
     run('DELETE FROM software WHERE agent_id=?', a.id);
     for (const s of sw.slice(0, 20000)) {
       if (!s || !s.name) continue;
-      run('INSERT INTO software(agent_id, name, version, publisher) VALUES(?,?,?,?)', a.id, str(s.name), str(s.version, 200), str(s.publisher));
+      run('INSERT INTO software(agent_id, name, version, publisher, size, installed_at, location) VALUES(?,?,?,?,?,?,?)', a.id, str(s.name), str(s.version, 200), str(s.publisher),
+        sizeOf(s.size), installedAt(s.installed), str(String(s.location || '').trim().replace(/^"|"$/g, ''), 500) || null);
     }
     run('UPDATE agents SET want_inventory=0, inventory_at=? WHERE id=?', Date.now(), a.id);
   });
@@ -418,7 +436,7 @@ route('POST', '/api/agent/result-raw', async (ctx) => {
 route('POST', '/api/agent/inventory-raw', async (ctx) => {
   const a = authAgent(ctx);
   const text = (await readRaw(ctx.req, 16 * 1024 * 1024)).toString('utf8');
-  const sw = text.split('\n').filter(Boolean).map((l) => { const [name, version, publisher] = l.replace(/\r$/, '').split('\t'); return { name, version, publisher }; });
+  const sw = parseSoftwareLines(text);
   sendText(ctx.res, 200, JSON.stringify(saveSoftware(a, sw)), 'application/json');
 }, { raw: true });
 

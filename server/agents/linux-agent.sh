@@ -188,10 +188,15 @@ EOF
 
 send_inventory() {
   local f="$JOBDIR/.inventory.json" list
+  # name<TAB>version<TAB>publisher<TAB>size bytes<TAB>installed (epoch s)<TAB>location
   if command -v dpkg-query >/dev/null 2>&1; then
-    list=$(dpkg-query -W -f='${Package}\t${Version}\t${Maintainer}\n' 2>/dev/null)
+    # installed = when the package's file list was last written (its install / last upgrade)
+    list=$( { stat -c '%n %Y' /var/lib/dpkg/info/*.list 2>/dev/null | sed 's|^/var/lib/dpkg/info/||; s|\.list | |; s|:[^ ]* | |'; echo '--'
+      dpkg-query -W -f='${Package}\t${Version}\t${Maintainer}\t${Installed-Size}\n' 2>/dev/null; } |
+      awk -F'\t' '$0 == "--" { body = 1; next } !body { split($0, p, " "); T[p[1]] = p[2]; next }
+        { printf "%s\t%s\t%s\t%s\t%s\t\n", $1, $2, $3, ($4 ~ /^[0-9]+$/ ? $4 * 1024 : ""), T[$1] }')
   elif command -v rpm >/dev/null 2>&1; then
-    list=$(rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{VENDOR}\n' 2>/dev/null)
+    list=$(rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{VENDOR}\t%{SIZE}\t%{INSTALLTIME}\t\n' 2>/dev/null)
   elif command -v apk >/dev/null 2>&1; then
     list=$(apk info -v 2>/dev/null | sed -E 's/^(.+)-([^-]+-r[0-9]+)$/\1\t\2\t/')
   elif command -v pacman >/dev/null 2>&1; then

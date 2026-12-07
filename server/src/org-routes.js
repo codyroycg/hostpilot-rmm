@@ -118,9 +118,10 @@ route('GET', '/api/export/:kind', (ctx) => {
       'last_seen', 'booted', 'enrolled', 'agent_version', 'pending_updates', 'restart_needed', 'warranty_end', ...defs.map((f) => f.label)], rows);
   }
   if (kind === 'software') {
-    const rows = all(`SELECT a.hostname, c.name AS client, s.name, s.version, s.publisher FROM software s JOIN agents a ON a.id=s.agent_id LEFT JOIN clients c ON c.id=a.client_id
+    const rows = all(`SELECT a.hostname, c.name AS client, s.name, s.version, s.publisher, s.size, s.installed_at, s.location FROM software s JOIN agents a ON a.id=s.agent_id LEFT JOIN clients c ON c.id=a.client_id
                       WHERE ${scopeSql('a.client_id')} ORDER BY a.hostname, s.name`);
-    return sendCsv(ctx.res, `hostpilot-software-${day}.csv`, ['hostname', 'client', 'software', 'version', 'publisher'], rows.map((r) => [r.hostname, r.client, r.name, r.version, r.publisher]));
+    return sendCsv(ctx.res, `hostpilot-software-${day}.csv`, ['hostname', 'client', 'software', 'version', 'publisher', 'size_mb', 'installed', 'location'],
+      rows.map((r) => [r.hostname, r.client, r.name, r.version, r.publisher, r.size ? (r.size / 1048576).toFixed(1) : '', r.installed_at ? new Date(r.installed_at).toISOString().slice(0, 10) : '', r.location]));
   }
   if (kind === 'alerts') {
     const days = clampInt(ctx.query.get('days'), 1, 3650, 90);

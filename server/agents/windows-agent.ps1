@@ -219,7 +219,19 @@ function Send-Inventory {
         $key = "$($item.DisplayName)|$($item.DisplayVersion)"
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
-        [void]$sw.Add(@{ name = [string]$item.DisplayName; version = [string]$item.DisplayVersion; publisher = [string]$item.Publisher })
+        # install folder: InstallLocation, else the folder of the program's icon (msiexec / Installer cache icons don't count)
+        $loc = ([string]$item.InstallLocation).Trim().Trim('"').TrimEnd('\')
+        if ($loc -match '\\Package Cache\\') { $loc = '' }
+        if (-not $loc -and $item.DisplayIcon) {
+            $icon = (([string]$item.DisplayIcon) -replace ',\s*-?\d+$', '').Trim().Trim('"')
+            # (installer caches hold the setup program, not the installed one)
+            if ($icon -match '^[A-Za-z]:\\' -and $icon -notmatch '\\(Windows\\Installer|system32|SysWOW64|Package Cache|Installshield Installation Information|AppData\\Local\\Temp)\\') { $loc = Split-Path $icon -Parent }
+        }
+        # install date: InstallDate (yyyyMMdd), else when the install folder was created
+        $date = [string]$item.InstallDate
+        if ($date -notmatch '^\d{8}$' -and $loc) { try { $date = (Get-Item -LiteralPath $loc -ErrorAction Stop).CreationTimeUtc.ToString('yyyyMMdd') } catch { $date = '' } }
+        $size = 0; if ($item.EstimatedSize) { $size = [int64]$item.EstimatedSize * 1024 }   # registry value is in KB
+        [void]$sw.Add(@{ name = [string]$item.DisplayName; version = [string]$item.DisplayVersion; publisher = [string]$item.Publisher; size = $size; installed = $date; location = $loc })
     }
     Invoke-Api POST '/api/agent/inventory' @{ software = @($sw) } 120 | Out-Null
     Write-Log "inventory sent ($($sw.Count) packages)"

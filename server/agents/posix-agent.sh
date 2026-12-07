@@ -346,14 +346,20 @@ EOF
 
 send_inventory() {
   f="$JOBDIR/.inventory"
+  # name<TAB>version<TAB>publisher<TAB>size bytes<TAB>installed (epoch s)<TAB>location
   if [ "$OS" = FreeBSD ] && command -v pkg >/dev/null 2>&1; then
-    pkg query "%n${TAB}%v${TAB}%m" 2>/dev/null > "$f"
+    pkg query "%n${TAB}%v${TAB}%m${TAB}%sb${TAB}%t${TAB}%p" 2>/dev/null > "$f"
   elif command -v opkg >/dev/null 2>&1; then
-    opkg list-installed 2>/dev/null | awk -F' - ' '{ print $1 "\t" $2 "\t" }' > "$f"
+    # the status file has each package's install time (and its size, when the package declared one)
+    st=""; for s in $ROOT/usr/lib/opkg/status $ROOT/var/lib/opkg/status; do [ -r "$s" ] && { st="$s"; break; }; done
+    { [ -n "$st" ] && cat "$st"; echo '--LIST--'; opkg list-installed 2>/dev/null; } | awk -F': ' '
+      $0 == "--LIST--" { list = 1; next }
+      !list { if ($1 == "Package") p = $2; else if ($1 == "Installed-Time") T[p] = $2; else if ($1 == "Installed-Size") S[p] = $2; next }
+      { split($0, a, " - "); printf "%s\t%s\t\t%s\t%s\t\n", a[1], a[2], (S[a[1]] ~ /^[0-9]+$/ ? S[a[1]] : ""), T[a[1]] }' > "$f"
   elif command -v apk >/dev/null 2>&1; then
     apk info -v 2>/dev/null | awk '{ n = split($0, p, "-"); if (n < 3) next; name = p[1]; for (i = 2; i <= n - 2; i++) name = name "-" p[i]; print name "\t" p[n-1] "-" p[n] "\t" }' > "$f"
   elif command -v dpkg-query >/dev/null 2>&1; then
-    dpkg-query -W -f='${Package}\t${Version}\t${Maintainer}\n' 2>/dev/null > "$f"
+    dpkg-query -W -f='${Package}\t${Version}\t${Maintainer}\t${Installed-Size}\n' 2>/dev/null | awk -F'\t' '{ printf "%s\t%s\t%s\t%s\t\t\n", $1, $2, $3, ($4 ~ /^[0-9]+$/ ? $4 * 1024 : "") }' > "$f"
   else
     : > "$f"
   fi

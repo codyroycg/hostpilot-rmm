@@ -2128,18 +2128,43 @@ async function devJobs(el, a) {
 async function devSoftware(el, a) {
   const sw = await api('GET', `/api/agents/${a.id}/software`);
   const tech = can('tech');
-  el.innerHTML = `<div class="toolbar"><input type="search" id="sw-q" placeholder="Filter ${sw.length} packages…">
-      <span class="muted small">Inventory updated ${fmtAgo(a.inventory_at)}</span><span class="grow"></span>
-      ${tech && !['macos', 'android', 'pfsense', 'busybox'].includes(a.platform) ? '<button class="btn primary" id="sw-install">Install software…</button>' : ''}</div>
-    <div class="card flush"><div class="table-wrap"><table><thead><tr><th>Name</th><th>Version</th><th>Publisher</th>${tech ? '<th></th>' : ''}</tr></thead><tbody id="sw-body"></tbody></table></div></div>`;
+  const manage = tech && !['macos', 'android', 'pfsense', 'busybox'].includes(a.platform);
+  let sort = state.swSort || 'name';
+  const total = sw.reduce((n, s) => n + (s.size || 0), 0);
+  const sized = sw.filter((s) => s.size).length;
+  el.innerHTML = `<div class="toolbar"><input type="search" id="sw-q" placeholder="Filter ${sw.length} packages: name, publisher or folder…">
+      <span class="muted small">Inventory updated ${fmtAgo(a.inventory_at)}${sized ? ` · ${fmtBytes(total)} in ${sized} package${sized === 1 ? '' : 's'} with a known size` : ''}</span><span class="grow"></span>
+      ${manage ? '<button class="btn primary" id="sw-install">Install software…</button>' : ''}</div>
+    <div class="card flush"><div class="table-wrap"><table><thead><tr>
+      ${[['name', 'Name'], ['version', 'Version'], ['publisher', 'Publisher'], ['size', 'Size', 'right'], ['installed_at', 'Installed'], ['location', 'Location']]
+        .map(([k, l, cls]) => `<th class="${cls || ''}"><a href="#" data-sort="${k}">${l}<span data-arrow="${k}"></span></a></th>`).join('')}
+      ${tech ? '<th></th>' : ''}</tr></thead><tbody id="sw-body"></tbody></table></div></div>
+    <p class="small muted">Size, install date and folder are what ${a.platform === 'windows' ? 'each program registered with Windows (some installers leave them out; the date then comes from when the program\'s folder was created)'
+      : a.platform === 'macos' ? 'macOS reports for each app bundle in /Applications' : a.platform === 'android' ? 'Android reports (size = the app\'s installed files, without its data)'
+      : 'the package manager recorded (dpkg, rpm, pkg, opkg; apk and pacman report no sizes or dates)'}. They appear after the device's next inventory with the updated agent.</p>`;
   const draw = () => {
     const q = $('#sw-q').value.toLowerCase();
-    const rows = sw.filter((s) => !q || `${s.name} ${s.publisher}`.toLowerCase().includes(q));
+    const dir = sort.startsWith('-') ? -1 : 1, key = sort.replace(/^-/, '');
+    const val = (s) => s[key] ?? (key === 'size' || key === 'installed_at' ? -1 : '');
+    const rows = sw.filter((s) => !q || `${s.name} ${s.publisher} ${s.location || ''}`.toLowerCase().includes(q))
+      .sort((x, y) => { const a1 = val(x), b1 = val(y); return (typeof a1 === 'number' ? a1 - b1 : String(a1).localeCompare(String(b1), undefined, { numeric: true, sensitivity: 'base' })) * dir; });
+    $$('[data-arrow]', el).forEach((s) => { s.textContent = s.dataset.arrow === key ? (dir > 0 ? ' ▴' : ' ▾') : ''; });
     $('#sw-body').innerHTML = rows.slice(0, 2000).map((s) => `<tr><td>${esc(s.name)}</td><td class="mono small">${esc(s.version)}</td><td class="small muted">${esc(s.publisher)}</td>
-      ${tech && ['macos', 'android', 'pfsense', 'busybox'].includes(a.platform) ? '<td class="right small muted">—</td>' : ''}${tech && !['macos', 'android', 'pfsense', 'busybox'].includes(a.platform) ? `<td class="right nowrap"><button class="btn sm" data-sw="reinstall" data-name="${esc(s.name)}">Reinstall</button> <button class="btn sm danger" data-sw="uninstall" data-name="${esc(s.name)}">Uninstall</button></td>` : ''}</tr>`).join('')
-      || `<tr><td colspan="4" class="empty">No software inventory yet</td></tr>`;
+      <td class="right nowrap small">${s.size ? fmtBytes(s.size) : '<span class="muted">—</span>'}</td>
+      <td class="nowrap small" ${s.installed_at ? `title="${esc(fmtDate(s.installed_at))}"` : ''}>${s.installed_at ? new Date(s.installed_at).toLocaleDateString() : '<span class="muted">—</span>'}</td>
+      <td class="small mono" style="max-width:300px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" ${s.location ? `title="${esc(s.location)}"` : ''}>${s.location ? esc(s.location) : '<span class="muted">—</span>'}</td>
+      ${tech && !manage ? '<td class="right small muted">—</td>' : ''}${manage ? `<td class="right nowrap"><button class="btn sm" data-sw="reinstall" data-name="${esc(s.name)}">Reinstall</button> <button class="btn sm danger" data-sw="uninstall" data-name="${esc(s.name)}">Uninstall</button></td>` : ''}</tr>`).join('')
+      || `<tr><td colspan="7" class="empty">No software inventory yet</td></tr>`;
   };
   $('#sw-q').addEventListener('input', draw);
+  el.querySelector('thead').addEventListener('click', (e) => {
+    const k = e.target.closest('[data-sort]')?.dataset.sort;
+    if (!k) return;
+    e.preventDefault();
+    // first click on size / date sorts biggest / newest first
+    sort = state.swSort = sort === k ? `-${k}` : sort === `-${k}` ? k : (k === 'size' || k === 'installed_at' ? `-${k}` : k);
+    draw();
+  });
   draw();
   if (!tech) return;
   $('#sw-install')?.addEventListener('click', () => installSoftwareModal(a));

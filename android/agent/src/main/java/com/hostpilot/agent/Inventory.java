@@ -216,6 +216,15 @@ final class Inventory {
             a.put("version", pi.versionName != null ? pi.versionName
                     : String.valueOf(Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode));
             a.put("publisher", source(pm, pi.packageName, system) + " · " + pi.packageName);
+            // install date, where the app lives, and the size of its APK files (app data isn't included:
+            // reading that needs the usage-access permission)
+            a.put("installed", pi.firstInstallTime);
+            if (ai.sourceDir != null) {
+                a.put("location", new java.io.File(ai.sourceDir).getParent());
+                long size = new java.io.File(ai.sourceDir).length();
+                if (ai.splitSourceDirs != null) for (String s : ai.splitSourceDirs) size += new java.io.File(s).length();
+                if (size > 0) a.put("size", size);
+            }
             out.put(a);
         }
         return out;

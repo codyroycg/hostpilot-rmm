@@ -18,7 +18,7 @@ This file checks HostPilot against a typical RMM evaluation checklist (December 
 | ✅ | **Hardware inventory** | Manufacturer, model, serial, CPU, RAM, disks (make, model, SMART), network adapters (make, model, MAC, speed, VPN), USB devices, printers. |
 | ✅ | **OS inventory** | Edition, version, build, hostname, uptime, last boot. |
 | ✅ 🆕 | **Network inventory** | IP and MAC addresses, interfaces, public IP (a firewall's WAN address). 🆕 Site per device. |
-| ✅ | **Software inventory, searchable across the fleet** | The Software page searches every device. |
+| ✅ | **Software inventory, searchable across the fleet** | The Software page searches every device. 🆕 Each program's size, install date and install folder (Windows registry, dpkg, rpm, pkg, opkg, macOS app bundles, Android), sortable on the device's Software tab and included in the CSV export. apk and pacman report no size or date; Linux packages have no single folder. |
 | 🆕 | **Tags, custom fields, notes, saved filters, dynamic groups** | Tags and custom fields (defined under Settings → Custom fields) per device, also in bulk. Notes already existed. 🆕 **Device groups**: saved filters on client, site, tag, platform, type, OS, hostname, model, IP, user, online, installed software or any custom field. Devices join and leave by themselves. Groups filter the device list and are targets for scripts, schedules, monitors, configuration and patch policies. |
 | ✅ 🆕 | **Inventory export, change history, warranty / lifecycle** | Per-device history timeline (✅); warranty dates, lookup and alerts (✅). 🆕 CSV exports: devices (every field and custom field), software, missing updates, alerts, jobs, device history. |
 

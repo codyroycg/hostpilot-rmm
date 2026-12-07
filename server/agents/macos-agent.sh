@@ -131,13 +131,16 @@ EOF
 
 # installed applications (name, version, bundle id)
 send_inventory() {
-  local f="$JOBDIR/.inventory.json" list="" app n v id
+  local f="$JOBDIR/.inventory.json" list="" app n v id sz born
   for app in /Applications/*.app /Applications/*/*.app /Applications/Utilities/*.app; do
     [ -d "$app" ] || continue
     n=$(defaults read "$app/Contents/Info" CFBundleName 2>/dev/null || basename "$app" .app)
     v=$(defaults read "$app/Contents/Info" CFBundleShortVersionString 2>/dev/null)
     id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)
-    list="$list$(printf '%s\t%s\t%s' "$n" "$v" "$id" | tr '\n' ' ')
+    # size: Spotlight's figure for the bundle (instant), else count it; installed: when the bundle was created here
+    sz=$(mdls -raw -name kMDItemLogicalSize "$app" 2>/dev/null); case "$sz" in ''|*[!0-9]*) sz=$(( $(du -sk "$app" 2>/dev/null | cut -f1) * 1024 )) ;; esac
+    born=$(stat -f %B "$app" 2>/dev/null)
+    list="$list$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$n" "$v" "$id" "$sz" "$born" "$app" | tr '\n' ' ')
 "
   done
   printf '{"software_b64":"%s"}' "$(printf '%s' "$list" | b64)" > "$f"

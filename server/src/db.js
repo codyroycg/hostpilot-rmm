@@ -228,7 +228,10 @@ addColumn('agents', 'site', 'TEXT');              // site / location within the 
 addColumn('agents', 'load_avg', 'TEXT');          // "1.20 0.80 0.50" (Linux, macOS, BSD)
 addColumn('agents', 'boot_prev', 'INTEGER');      // previous boot time, for unexpected-restart detection
 addColumn('agents', 'unexpected_boot', 'INTEGER');
-addColumn('net_devices', 'watch', 'INTEGER DEFAULT 0'); // alert when it stops answering network scans // last restart that HostPilot didn't ask for (power loss, crash, someone pressed Restart)
+addColumn('net_devices', 'watch', 'INTEGER DEFAULT 0');
+addColumn('software', 'size', 'INTEGER');          // bytes on disk (as reported by the installer / package manager)
+addColumn('software', 'installed_at', 'INTEGER');  // ms since epoch
+addColumn('software', 'location', 'TEXT');         // install folder / app bundle / package path // alert when it stops answering network scans // last restart that HostPilot didn't ask for (power loss, crash, someone pressed Restart)
 addColumn('enroll_tokens', 'site', 'TEXT');       // devices enrolled with this token get this site
 addColumn('users', 'email', 'TEXT');
 addColumn('users', 'disabled', 'INTEGER DEFAULT 0');

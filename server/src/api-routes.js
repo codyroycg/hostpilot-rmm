@@ -598,7 +598,7 @@ route('GET', '/api/agents/:id/metrics', (ctx) => {
 
 route('GET', '/api/agents/:id/software', (ctx) => {
   need(ctx);
-  return all('SELECT name, version, publisher FROM software WHERE agent_id=? ORDER BY name COLLATE NOCASE', loadAgent(ctx.params.id).id);
+  return all('SELECT name, version, publisher, size, installed_at, location FROM software WHERE agent_id=? ORDER BY name COLLATE NOCASE', loadAgent(ctx.params.id).id);
 });
 
 route('GET', '/api/agents/:id/jobs', (ctx) => {
