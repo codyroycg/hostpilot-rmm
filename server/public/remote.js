@@ -155,6 +155,9 @@ let pendingMove = null;
 canvas.addEventListener('mousemove', (e) => {
   if (!pendingMove) requestAnimationFrame(() => { send(`mm ${pendingMove}`); pendingMove = null; });
   pendingMove = norm(e);
+  // keep the touch pointer where the mouse left the remote cursor, and hide it while a mouse is in use
+  [cur.x, cur.y] = pendingMove.split(' ').map(Number);
+  if (touchInput) { touchInput = false; drawPointer(); }
 });
 canvas.addEventListener('mousedown', (e) => { e.preventDefault(); canvas.focus(); send(`md ${e.button} ${norm(e)}`); });
 canvas.addEventListener('mouseup', (e) => { e.preventDefault(); send(`mu ${e.button} ${norm(e)}`); });
@@ -188,8 +191,11 @@ function moveCursor(nx, ny) {
   followCursor();
   drawPointer();
 }
+// The drawn pointer is only for touch screens (a phone shows no cursor of its own). With a mouse the real cursor
+// is visible, so it stays hidden; it appears once a finger touches the screen and goes again when the mouse moves.
+let touchInput = matchMedia('(hover: none)').matches;
 function drawPointer() {
-  const show = touchMode === 'trackpad' && canvas.width && connected;
+  const show = touchMode === 'trackpad' && touchInput && canvas.width && connected;
   pointerEl.classList.toggle('hidden', !show);
   if (!show) return;
   const r = canvas.getBoundingClientRect(), s = $('#r-stage').getBoundingClientRect();
@@ -220,6 +226,7 @@ const buzz = () => { if (navigator.vibrate) navigator.vibrate(15); };
 
 canvas.addEventListener('touchstart', (e) => {
   e.preventDefault();
+  if (!touchInput) { touchInput = true; drawPointer(); }
   const now = Date.now();
   if (e.touches.length >= 2) {
     if (touch) { clearTimeout(touch.timer); if (touch.down) send(`mu 0 ${posStr()}`); }
