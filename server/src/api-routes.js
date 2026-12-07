@@ -996,6 +996,13 @@ route('PUT', '/api/settings', (ctx) => {
   const u = need(ctx, 'admin');
   const b = { ...(ctx.body || {}) };
   for (const k of SECRET_SETTINGS) if (b[k] === '********') delete b[k];
+  if (b.server_url !== undefined) {
+    const v = String(b.server_url || '').trim().replace(/\/+$/, '');
+    let ok = !v;
+    if (v) { try { const u2 = new URL(v); ok = /^https?:$/.test(u2.protocol) && u2.pathname === '/' && !u2.search && !u2.hash && !u2.username; } catch { ok = false; } }
+    if (!ok) throw new HttpError(400, 'Server address: enter just the address, e.g. https://rmm.example.com');
+    b.server_url = v;
+  }
   if (b.custom_fields !== undefined) {
     let defs = [];
     try { defs = typeof b.custom_fields === 'string' ? JSON.parse(b.custom_fields || '[]') : b.custom_fields; } catch { throw new HttpError(400, 'Custom fields: invalid list'); }

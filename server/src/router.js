@@ -1,4 +1,5 @@
 import { HttpError } from './util.js';
+import { getSettings } from './db.js';
 
 const routes = [];
 
@@ -70,7 +71,11 @@ export function clientIp(req) {
   return (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
 }
 
+// The address agents are installed with and download links point to. In order: Settings → Server address,
+// the PUBLIC_URL environment variable, then the address the request came in on.
 export function publicUrl(req) {
+  const set = String(getSettings().server_url || '').trim();
+  if (set) return set.replace(/\/+$/, '');
   if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
   const proto = (req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http')).toString().split(',')[0];
   const host = req.headers['x-forwarded-host'] || req.headers.host;

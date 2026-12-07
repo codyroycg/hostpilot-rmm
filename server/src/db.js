@@ -280,6 +280,7 @@ export function tx(fn) {
 
 // ---- settings ----
 export const SETTING_DEFAULTS = {
+  server_url: '',      // address agents and download links use, e.g. https://rmm.example.com (empty = PUBLIC_URL, else the browser's address)
   cpu_threshold: 90,
   mem_threshold: 90,
   disk_threshold: 90,

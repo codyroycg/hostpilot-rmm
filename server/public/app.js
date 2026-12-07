@@ -3380,6 +3380,11 @@ async function pageSettings(view, tab) {
   if (tab === 'users') return settingsUsers(el);
   if (tab === 'audit') return settingsAudit(el);
   el.innerHTML = `<div class="grid cols-2">
+    ${admin ? `<form class="card" id="url-form" style="grid-column:1/-1"><h2>Server address</h2>
+      <div class="field"><label>Address agents and installers use</label><input name="server_url" type="url" value="${esc(s.server_url || '')}" placeholder="${esc(location.origin)}">
+        <div class="small muted">Set this to the address that works from anywhere (e.g. <span class="mono">https://rmm.yourdomain.com</span>) so download links and new installers use it,
+        whichever address you opened the console from. Empty = the address in your browser. Devices already installed keep the address they were installed with.</div></div>
+      <div class="row"><button class="btn primary">Save address</button></div></form>` : ''}
     ${admin ? `<form class="card" id="set-form" style="grid-column:1/-1"><h2>Monitoring & alerting</h2>
       <div class="form-grid">${num('cpu_threshold', 'CPU alert %', '3-check average; 0 disables')}${num('mem_threshold', 'Memory alert %')}${num('disk_threshold', 'Disk alert %')}${num('offline_minutes', 'Offline alert after (min)')}</div>
       <div class="form-grid">${num('checkin_seconds', 'Agent check-in (sec)')}${num('inventory_hours', 'Inventory refresh (hours)')}${num('update_scan_hours', 'OS update scan (hours)', '0 disables automatic scans')}${num('metric_retention_days', 'Keep metrics (days)')}${num('job_retention_days', 'Keep job output (days)')}${num('conn_retention_days', 'Keep connection log (days)')}</div>
@@ -3403,6 +3408,7 @@ async function pageSettings(view, tab) {
       <p class="small muted">Current agent versions: Windows <span class="mono">${cfg.agent_versions.windows}</span>, Linux <span class="mono">${cfg.agent_versions.linux}</span>, macOS <span class="mono">${cfg.agent_versions.macos}</span>, pfSense/BusyBox <span class="mono">${cfg.agent_versions.busybox}</span>. Agents self-update when these change.</p></form>` : ''}
   </div>`;
   saveForm('set-form');
+  saveForm('url-form');
 }
 
 // ---- Settings → My account: password, email, two-factor sign-in ----
