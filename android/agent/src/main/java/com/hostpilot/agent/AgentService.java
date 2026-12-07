@@ -26,9 +26,10 @@ import java.text.DateFormat;
 import java.util.Date;
 
 /**
- * The agent: a foreground service that checks in with the HostPilot server every check-in interval, waits briefly
- * for commands, runs them and reports the results. An inexact "allow while idle" alarm brings it back while the
- * device is dozing, and BootReceiver starts it after a reboot or an app update.
+ * The agent: a foreground service that keeps a command poll open to the HostPilot server (so Ring, Lock, Unlock and
+ * messages arrive within a second or two, app open or not, screen on or off), checks in with its status every
+ * check-in interval, runs commands and reports the results. An "allow while idle" alarm is the backstop while the
+ * device dozes, and BootReceiver starts it after a reboot or an app update.
  */
 public class AgentService extends Service {
     private static final String TAG = "HostPilot";
@@ -119,46 +120,135 @@ public class AgentService extends Service {
             kicked = true;
             lock.notifyAll();
         }
+        Net.Call l = listening;
+        if (l != null) l.abort(); // stop waiting for commands and check in now
     }
 
+    /*
+     * Commands reach the phone through a request that is always open: the server answers it the moment a technician
+     * sends Ring, Lock, Unlock or a message, and the incoming answer wakes the phone even when it is asleep in Doze
+     * (a foreground service keeps network access there). Without it, commands only arrived at the next check-in,
+     * which Android delays to every 9+ minutes while the screen is off, so they seemed to work only with the app open.
+     * Check-ins (status, battery, location…) run on their own timer between the polls.
+     */
+    private static final int LISTEN_SCREEN_ON = 25;   // seconds a poll stays open while the screen is on
+    private static final int LISTEN_SCREEN_OFF = 55;  // and while it is off (under the 90-100 s limit of Caddy / Cloudflare)
+    private static final int CHECKIN_SCREEN_OFF = 300; // status reports at most every 5 minutes while the screen is off
+
+    private volatile Net.Call listening;
+
     private void loop() {
+        long nextCheckin = 0;
+        int failures = 0;
         while (running) {
             if (!Prefs.enrolled(this)) break;
             wake.acquire(3 * 60 * 1000L);
-            boolean again = false;
-            try {
-                again = cycle();
-            } catch (Net.HttpError e) {
-                if (e.code == 401) { // the server no longer knows this device (deleted in the console)
-                    removed("The device was removed from HostPilot.");
-                    break;
-                }
-                Prefs.error(this, e.getMessage());
-            } catch (IOException e) {
-                Prefs.error(this, e.getMessage() == null ? e.toString() : e.getMessage());
-            } catch (Throwable t) {
-                Log.e(TAG, "check-in failed", t);
-                Prefs.error(this, t.toString());
-            } finally {
-                refreshNotification();
-                if (wake.isHeld()) wake.release();
-            }
-            if (!running) break;
-            int secs = Prefs.interval(this);
-            scheduleAlarm(secs);
+            boolean kick;
             synchronized (lock) {
-                try {
-                    if (!kicked && !again) lock.wait(secs * 1000L);
-                } catch (InterruptedException e) {
-                    break;
-                }
+                kick = kicked;
                 kicked = false;
             }
+            try {
+                if (kick || failures > 0 || SystemClock.elapsedRealtime() >= nextCheckin) {
+                    boolean again = cycle();
+                    nextCheckin = again ? 0 : SystemClock.elapsedRealtime() + checkinGap() * 1000L;
+                }
+                failures = 0;
+                if (running && nextCheckin > 0) {
+                    if (listen(nextCheckin)) nextCheckin = 0;
+                }
+            } catch (Throwable t) {
+                if (failed(t)) break;
+                failures++;
+            } finally {
+                listening = null;
+                refreshNotification();
+            }
+            if (!running) break;
+            if (failures > 0) {
+                // the server or network is down: try again after a pause that grows to the check-in interval
+                int secs = Math.min(Prefs.interval(this), 10 * failures);
+                scheduleAlarm(secs);
+                if (wake.isHeld()) wake.release();
+                synchronized (lock) {
+                    try {
+                        if (!kicked) lock.wait(secs * 1000L);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
+            }
         }
+        if (wake.isHeld()) wake.release();
         stopSelf();
     }
 
-    /** One check-in: report status, then fetch and run commands. Returns true to check in again right away. */
+    /** Handles an error from a check-in or poll. Returns true when the agent must stop. */
+    private boolean failed(Throwable t) {
+        if (t instanceof Net.HttpError && ((Net.HttpError) t).code == 401) { // the server no longer knows this device
+            removed("The device was removed from HostPilot.");
+            return true;
+        }
+        if (t instanceof IOException) Prefs.error(this, t.getMessage() == null ? t.toString() : t.getMessage());
+        else {
+            Log.e(TAG, "check-in failed", t);
+            Prefs.error(this, t.toString());
+        }
+        return false;
+    }
+
+    private boolean interactive() { return getSystemService(PowerManager.class).isInteractive(); }
+
+    private int checkinGap() {
+        int secs = Prefs.interval(this);
+        return interactive() ? secs : Math.max(secs, CHECKIN_SCREEN_OFF);
+    }
+
+    /**
+     * Waits for commands until the next check-in is due and runs any that arrive. The wake lock is let go while
+     * waiting so the phone can sleep; the server's answer wakes it. Returns true to check in again right away.
+     */
+    private boolean listen(long until) throws IOException, JSONException {
+        long left = (until - SystemClock.elapsedRealtime()) / 1000;
+        if (left < 1) return false;
+        int wait = (int) Math.min(left, interactive() ? LISTEN_SCREEN_ON : LISTEN_SCREEN_OFF);
+        // backstop in case the connection dies silently while the phone sleeps: an alarm kicks the agent
+        scheduleAlarm(wait + 45);
+        Net.Call call = new Net.Call();
+        listening = call;
+        synchronized (lock) {
+            if (kicked) return false;
+        }
+        if (wake.isHeld()) wake.release();
+        JSONObject p;
+        try {
+            p = Net.call(this, "GET", "/api/agent/poll?wait=" + wait, null, (wait + 30) * 1000, call);
+        } catch (IOException e) {
+            wake.acquire(3 * 60 * 1000L);
+            if (call.aborted()) { listening = null; return false; } // kicked: the loop checks in now
+            throw e;
+        }
+        wake.acquire(3 * 60 * 1000L);
+        listening = null;
+        return handlePoll(p);
+    }
+
+    /** Runs the commands in a poll answer. Returns true when the device should check in again right away. */
+    private boolean handlePoll(JSONObject p) throws IOException, JSONException {
+        offerUpdate(p.optString("version", ""), p.optString("version_name", ""));
+        if (p.optBoolean("want_inventory")) sendInventory();
+        JSONArray jobs = p.optJSONArray("jobs");
+        boolean again = false;
+        if (jobs != null) {
+            for (int i = 0; i < jobs.length() && running; i++) {
+                if (runJob(jobs.getJSONObject(i))) again = true;
+                if (!Prefs.enrolled(this)) { running = false; return false; }
+            }
+        }
+        return again;
+    }
+
+    /** One check-in: report status, then fetch and run waiting commands. Returns true to check in again right away. */
     private boolean cycle() throws IOException, JSONException {
         String checkinError = null;
         try {
@@ -170,20 +260,12 @@ public class AgentService extends Service {
             if (e.code == 401 || e.code < 500) throw e;
             checkinError = "Server error during check-in (" + e.getMessage() + ")";
         }
-        boolean interactive = getSystemService(PowerManager.class).isInteractive();
         boolean again = false;
         for (int round = 0; round < 5 && running; round++) {
-            // while the screen is on, wait up to 20 s for a command so they arrive almost instantly
-            int wait = round == 0 && interactive ? 20 : 0;
-            JSONObject p = Net.call(this, "GET", "/api/agent/poll?wait=" + wait, null, (wait + 30) * 1000);
-            offerUpdate(p.optString("version", ""), p.optString("version_name", ""));
-            if (p.optBoolean("want_inventory")) sendInventory();
+            JSONObject p = Net.call(this, "GET", "/api/agent/poll?wait=0", null, 30000);
             JSONArray jobs = p.optJSONArray("jobs");
+            if (handlePoll(p)) again = true;
             if (jobs == null || jobs.length() == 0) break;
-            for (int i = 0; i < jobs.length() && running; i++) {
-                if (runJob(jobs.getJSONObject(i))) again = true;
-                if (!Prefs.enrolled(this)) return false;
-            }
         }
         if (checkinError != null) Prefs.error(this, checkinError);
         return again;

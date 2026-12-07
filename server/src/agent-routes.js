@@ -327,7 +327,8 @@ function saveSoftware(a, sw) {
 
 route('GET', '/api/agent/poll', async (ctx) => {
   const a = authAgent(ctx);
-  const wait = clampInt(ctx.query.get('wait'), 0, 30, 0);
+  // phones hold the poll open for up to ~55 s while asleep (proxies such as Caddy / Cloudflare allow 90-100 s)
+  const wait = clampInt(ctx.query.get('wait'), 0, 60, 0);
   let jobs = claimJobs(a.id);
   if (!jobs.length && wait > 0) {
     await new Promise((resolve) => {

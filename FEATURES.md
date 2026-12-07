@@ -146,7 +146,7 @@ This file checks HostPilot against a typical RMM evaluation checklist (December 
 | ✗ | **EDR** | Not included. Defender status is checked by policy rules; no EDR deployment or response actions. |
 | ◐ | **Vulnerability management beyond patches** | Missing patches and policy compliance only. No CVE findings. |
 | ✗ | **Backup and DR** | Not included (Veeam detected as a role; its services are monitored). |
-| ◐ | **Mobile device management** | Android agent (inventory, locate, lock, ring, remote control, unlock). No iOS, no configuration profiles. |
+| ◐ | **Mobile device management** | Android agent (inventory, locate, lock, ring, remote control, unlock). 🆕 Commands arrive within seconds with the app closed and the phone asleep (the agent keeps a request to the server open). 🆕 Lock, Ring and Send message also work on Windows, Linux and macOS computers. No iOS, no configuration profiles. |
 | ✗ | **Microsoft 365 / cloud administration** | Not included. |
 | ◐ | **PSA** | Tickets, contacts, end-user portal and documentation. No contracts, time tracking or billing. |
 | ✗ | **Network configuration backup / deployment** | Not included (read-only discovery). |

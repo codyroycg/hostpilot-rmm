@@ -35,13 +35,42 @@ final class Net {
         return s;
     }
 
+    /** A request another thread can cancel (used for the long-running command poll). */
+    static final class Call {
+        private volatile HttpURLConnection h;
+        private volatile boolean aborted;
+
+        boolean aborted() { return aborted; }
+
+        void abort() {
+            aborted = true;
+            HttpURLConnection x = h;
+            if (x != null) {
+                try { x.disconnect(); } catch (RuntimeException ignored) { }
+            }
+        }
+    }
+
     static JSONObject call(Context c, String method, String path, JSONObject body, int readTimeoutMs) throws IOException {
-        return call(Prefs.server(c), Prefs.agentId(c), Prefs.secret(c), method, path, body, readTimeoutMs);
+        return call(Prefs.server(c), Prefs.agentId(c), Prefs.secret(c), method, path, body, readTimeoutMs, null);
+    }
+
+    static JSONObject call(Context c, String method, String path, JSONObject body, int readTimeoutMs, Call holder) throws IOException {
+        return call(Prefs.server(c), Prefs.agentId(c), Prefs.secret(c), method, path, body, readTimeoutMs, holder);
     }
 
     static JSONObject call(String server, String agentId, String secret, String method, String path, JSONObject body, int readTimeoutMs)
             throws IOException {
+        return call(server, agentId, secret, method, path, body, readTimeoutMs, null);
+    }
+
+    static JSONObject call(String server, String agentId, String secret, String method, String path, JSONObject body, int readTimeoutMs,
+            Call holder) throws IOException {
         HttpURLConnection h = (HttpURLConnection) new URL(server + path).openConnection();
+        if (holder != null) {
+            holder.h = h;
+            if (holder.aborted) { h.disconnect(); throw new IOException("cancelled"); }
+        }
         try {
             h.setConnectTimeout(15000);
             h.setReadTimeout(readTimeoutMs);
