@@ -3,12 +3,12 @@ import { route, listRoutes } from './router.js';
 import { all, get, run, audit } from './db.js';
 import { HttpError, clampInt, onlineWindow } from './util.js';
 import { need, loadAgent, sendCsv, cleanTags, customFieldDefs } from './api-routes.js';
-import { scopeSql, inScope, requirePerm } from './security.js';
+import { agentScopeSql, deviceInScope, requirePerm } from './security.js';
 import { FIELDS, OPS, cleanRules, matchesRules, listGroups, deviceHealth } from './groups.js';
 import { AGENT_VERSIONS } from './agent-routes.js';
 import { isPolling } from './jobs.js';
 
-const AGENTS = (extra = '') => all(`SELECT a.*, c.name AS client_name FROM agents a LEFT JOIN clients c ON c.id=a.client_id WHERE ${scopeSql('a.client_id')} ${extra} ORDER BY a.hostname COLLATE NOCASE`);
+const AGENTS = (extra = '') => all(`SELECT a.*, c.name AS client_name FROM agents a LEFT JOIN clients c ON c.id=a.client_id WHERE ${agentScopeSql('a')} ${extra} ORDER BY a.hostname COLLATE NOCASE`);
 const json = (v, d) => { try { return v ? JSON.parse(v) : d; } catch { return d; } };
 const iso = (t) => (t ? new Date(t).toISOString() : '');
 const online = (a) => isPolling(a.id) || (a.last_seen && Date.now() - a.last_seen < onlineWindow(a));
@@ -66,7 +66,7 @@ route('POST', '/api/agents/bulk-edit', (ctx) => {
   let n = 0;
   for (const id of ids) {
     const a = get('SELECT id, client_id, tags FROM agents WHERE id=?', id);
-    if (!a || !inScope(a.client_id)) continue;
+    if (!a || !deviceInScope(a)) continue;
     let tags = json(a.tags, []).filter((t) => !remove.includes(t.toLowerCase()));
     for (const t of add) if (!tags.some((x) => x.toLowerCase() === t.toLowerCase())) tags.push(t);
     run('UPDATE agents SET tags=? WHERE id=?', JSON.stringify(tags.slice(0, 30)), a.id);
@@ -80,7 +80,7 @@ route('GET', '/api/tags', (ctx) => {
   need(ctx);
   const count = new Map();
   for (const a of AGENTS()) for (const t of json(a.tags, [])) count.set(t, (count.get(t) || 0) + 1);
-  const sites = all(`SELECT site, COUNT(*) AS n FROM agents a WHERE site IS NOT NULL AND site != '' AND ${scopeSql('a.client_id')} GROUP BY site ORDER BY site COLLATE NOCASE`);
+  const sites = all(`SELECT site, COUNT(*) AS n FROM agents a WHERE site IS NOT NULL AND site != '' AND ${agentScopeSql('a')} GROUP BY site ORDER BY site COLLATE NOCASE`);
   return { tags: [...count].map(([tag, n]) => ({ tag, n })).sort((x, y) => x.tag.localeCompare(y.tag)), sites };
 });
 
@@ -119,26 +119,26 @@ route('GET', '/api/export/:kind', (ctx) => {
   }
   if (kind === 'software') {
     const rows = all(`SELECT a.hostname, c.name AS client, s.name, s.version, s.publisher, s.size, s.installed_at, s.location FROM software s JOIN agents a ON a.id=s.agent_id LEFT JOIN clients c ON c.id=a.client_id
-                      WHERE ${scopeSql('a.client_id')} ORDER BY a.hostname, s.name`);
+                      WHERE ${agentScopeSql('a')} ORDER BY a.hostname, s.name`);
     return sendCsv(ctx.res, `hostpilot-software-${day}.csv`, ['hostname', 'client', 'software', 'version', 'publisher', 'size_mb', 'installed', 'location'],
       rows.map((r) => [r.hostname, r.client, r.name, r.version, r.publisher, r.size ? (r.size / 1048576).toFixed(1) : '', r.installed_at ? new Date(r.installed_at).toISOString().slice(0, 10) : '', r.location]));
   }
   if (kind === 'alerts') {
     const days = clampInt(ctx.query.get('days'), 1, 3650, 90);
     const rows = all(`SELECT al.*, a.hostname, c.name AS client FROM alerts al JOIN agents a ON a.id=al.agent_id LEFT JOIN clients c ON c.id=a.client_id
-                      WHERE al.created_at > ? AND ${scopeSql('a.client_id')} ORDER BY al.created_at DESC`, Date.now() - days * 86400000);
+                      WHERE al.created_at > ? AND ${agentScopeSql('a')} ORDER BY al.created_at DESC`, Date.now() - days * 86400000);
     return sendCsv(ctx.res, `hostpilot-alerts-${day}.csv`, ['opened', 'resolved', 'hostname', 'client', 'type', 'severity', 'status', 'message', 'assigned_to', 'acknowledged_by', 'resolved_by'],
       rows.map((r) => [iso(r.created_at), iso(r.resolved_at), r.hostname, r.client, r.type, r.severity, r.status, r.message, r.assigned_to, r.ack_by, r.resolved_by]));
   }
   if (kind === 'jobs') {
     const days = clampInt(ctx.query.get('days'), 1, 3650, 30);
-    const rows = all(`SELECT j.*, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.created_at > ? AND ${scopeSql('a.client_id')} ORDER BY j.created_at DESC LIMIT 100000`, Date.now() - days * 86400000);
+    const rows = all(`SELECT j.*, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.created_at > ? AND ${agentScopeSql('a')} ORDER BY j.created_at DESC LIMIT 100000`, Date.now() - days * 86400000);
     return sendCsv(ctx.res, `hostpilot-jobs-${day}.csv`, ['created', 'finished', 'hostname', 'job', 'status', 'exit_code', 'by', 'approved_by', 'output (last line)'],
       rows.map((r) => [iso(r.created_at), iso(r.finished_at), r.hostname, r.name, r.status, r.exit_code, r.created_by, r.approved_by, String(r.stdout || r.stderr || '').trim().split('\n').pop()]));
   }
   if (kind === 'patches') {
     const rows = all(`SELECT a.hostname, c.name AS client, u.kb, u.title, u.severity, u.category FROM updates u JOIN agents a ON a.id=u.agent_id LEFT JOIN clients c ON c.id=a.client_id
-                      WHERE ${scopeSql('a.client_id')} ORDER BY a.hostname`);
+                      WHERE ${agentScopeSql('a')} ORDER BY a.hostname`);
     return sendCsv(ctx.res, `hostpilot-missing-updates-${day}.csv`, ['hostname', 'client', 'kb', 'update', 'severity', 'category'], rows.map((r) => [r.hostname, r.client, r.kb, r.title, r.severity, r.category]));
   }
   if (kind === 'history') {

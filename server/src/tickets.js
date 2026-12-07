@@ -4,7 +4,7 @@ import { all, get, run, tx } from './db.js';
 import { HttpError } from './util.js';
 import { notify } from './notify.js';
 import { deviceEvent } from './history.js';
-import { scopeSql, inScope } from './security.js';
+import { scopeSql, inScope, deviceIdSql, deviceInScope } from './security.js';
 
 export const STATUSES = [['new', 'New'], ['open', 'Open'], ['pending', 'Waiting on customer'], ['resolved', 'Resolved'], ['closed', 'Closed']];
 export const PRIORITIES = [['low', 'Low'], ['normal', 'Normal'], ['high', 'High'], ['urgent', 'Urgent']];
@@ -95,7 +95,8 @@ const TICKET_SELECT = `SELECT t.*, c.name AS client_name, a.hostname, ct.name AS
   FROM tickets t LEFT JOIN clients c ON c.id=t.client_id LEFT JOIN agents a ON a.id=t.agent_id LEFT JOIN contacts ct ON ct.id=t.contact_id`;
 
 export function listTickets({ status = 'active', client_id = null, agent_id = null, assignee = null, contact = null, q = '' } = {}) {
-  const where = [scopeSql('t.client_id')], p = [];   // console users limited to some customers see only their tickets
+  // console users limited to some customers / devices see only those customers' tickets and their devices' tickets
+  const where = [`(${scopeSql('t.client_id')} OR ${deviceIdSql('t.agent_id')})`], p = [];
   if (status === 'active') where.push(`t.status IN ${ACTIVE}`);
   else if (status && status !== 'all') { where.push('t.status=?'); p.push(status); }
   if (client_id) { where.push('t.client_id=?'); p.push(Number(client_id)); }
@@ -111,13 +112,14 @@ export function listTickets({ status = 'active', client_id = null, agent_id = nu
 
 export function getTicket(id, { includeInternal = true } = {}) {
   const tk = get(`${TICKET_SELECT} WHERE t.id=?`, Number(id));
-  if (!tk || !inScope(tk.client_id)) throw new HttpError(404, 'Ticket not found');
+  if (!tk || !(inScope(tk.client_id) || (tk.agent_id && deviceInScope(tk.agent_id, null)))) throw new HttpError(404, 'Ticket not found');
   tk.thread = all(`SELECT id, author, author_kind, body, internal, created_at FROM ticket_comments WHERE ticket_id=? ${includeInternal ? '' : 'AND internal=0'} ORDER BY id`, tk.id);
   return tk;
 }
 
 export function ticketCounts(username) {
   const r = get(`SELECT SUM(status='new') AS new, SUM(status IN ${ACTIVE}) AS active, SUM(status IN ${ACTIVE} AND assignee=?) AS mine,
-    SUM(status IN ${ACTIVE} AND assignee IS NULL) AS unassigned FROM tickets`, username);
+    SUM(status IN ${ACTIVE} AND assignee IS NULL) AS unassigned FROM tickets t
+    WHERE (${scopeSql('t.client_id')} OR ${deviceIdSql('t.agent_id')})`, username);
   return { new: r.new || 0, active: r.active || 0, mine: r.mine || 0, unassigned: r.unassigned || 0 };
 }

@@ -8,6 +8,7 @@ import { STATUSES, PRIORITIES, createTicket, addComment, updateTicket, listTicke
 import { TYPES, SEVERITIES, TEMPLATES, cleanMonitor, monitorOverview, deleteMonitor, presentMonitor } from './monitors.js';
 import { seal, open } from './vault.js';
 import { checkWarranty } from './tasks.js';
+import { userAccess, inScope, deviceInScope, scopeSql, agentScopeSql } from './security.js';
 
 const ROLE_RANK = { viewer: 1, tech: 2, admin: 3 };
 const optInt = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
@@ -24,9 +25,19 @@ route('GET', '/api/tickets', (ctx) => {
   return listTickets({ status: q.get('status') || 'active', client_id: q.get('client_id'), agent_id: q.get('agent_id'),
     assignee: q.get('assignee') === 'me' ? u.username : q.get('assignee'), q: String(q.get('q') || '').slice(0, 100) });
 });
+/** A ticket's customer / device must be one the user may see (users limited to some clients or devices). */
+function checkTicketTarget(b) {
+  if (!userAccess()) return;
+  const aid = b.agent_id ? String(b.agent_id) : null, cid = optInt(b.client_id);
+  const a = aid ? get('SELECT id, client_id FROM agents WHERE id=?', aid) : null;
+  if (aid && (!a || !deviceInScope(a))) throw new HttpError(404, 'Device not found');
+  if (cid != null && !inScope(cid) && !(a && a.client_id === cid)) throw new HttpError(404, 'Client not found');
+  if (!aid && cid == null) throw new HttpError(400, 'Pick a client or device you look after');
+}
 route('POST', '/api/tickets', (ctx) => {
   const u = need(ctx, 'tech');
   const b = ctx.body;
+  checkTicketTarget(b);
   const id = createTicket({ subject: b.subject, body: b.body, client_id: optInt(b.client_id), agent_id: b.agent_id ? String(b.agent_id) : null,
     contact_id: optInt(b.contact_id), priority: b.priority, assignee: b.assignee === 'me' ? u.username : b.assignee || null, source: 'tech', created_by: u.username });
   audit(u.username, 'ticket.create', `#${id} ${String(b.subject || '').slice(0, 100)}`);
@@ -35,11 +46,16 @@ route('POST', '/api/tickets', (ctx) => {
 route('GET', '/api/tickets/:id', (ctx) => { need(ctx); return getTicket(ctx.params.id); });
 route('PUT', '/api/tickets/:id', (ctx) => {
   const u = need(ctx, 'tech');
+  const tk = getTicket(ctx.params.id); // scope check first
+  if (ctx.body.client_id !== undefined || ctx.body.agent_id !== undefined) {
+    checkTicketTarget({ client_id: ctx.body.client_id !== undefined ? ctx.body.client_id : tk.client_id, agent_id: ctx.body.agent_id !== undefined ? ctx.body.agent_id : tk.agent_id });
+  }
   updateTicket(Number(ctx.params.id), ctx.body, u.username);
   return getTicket(ctx.params.id);
 });
 route('POST', '/api/tickets/:id/comments', (ctx) => {
   const u = need(ctx, 'tech');
+  getTicket(ctx.params.id); // scope check first
   addComment(Number(ctx.params.id), { author: u.username, author_kind: 'tech', body: ctx.body.body, internal: !!ctx.body.internal });
   if (ctx.body.status) updateTicket(Number(ctx.params.id), { status: ctx.body.status }, u.username);
   return getTicket(ctx.params.id);
@@ -54,7 +70,7 @@ route('DELETE', '/api/tickets/:id', (ctx) => {
 route('POST', '/api/tickets/from-alert/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const al = get('SELECT al.*, a.hostname, a.client_id FROM alerts al JOIN agents a ON a.id=al.agent_id WHERE al.id=?', Number(ctx.params.id));
-  if (!al) throw new HttpError(404, 'Alert not found');
+  if (!al || !deviceInScope(al.agent_id, al.client_id)) throw new HttpError(404, 'Alert not found');
   const existing = get('SELECT id FROM tickets WHERE alert_id=?', al.id);
   if (existing) return getTicket(existing.id);
   const id = createTicket({ subject: `${al.hostname}: ${al.message}`, body: `Created from a ${al.severity} alert raised ${new Date(al.created_at).toISOString().slice(0, 16).replace('T', ' ')} UTC.\n\n${al.message}`,
@@ -103,6 +119,26 @@ route('POST', '/api/monitors/:id/check', (ctx) => {
 
 const DOC_SELECT = `SELECT d.*, c.name AS client_name FROM doc_articles d LEFT JOIN clients c ON c.id=d.client_id`;
 const presentDoc = (d) => ({ ...d, agent_ids: (() => { try { return JSON.parse(d.agent_ids || '[]'); } catch { return []; } })() });
+// users limited to some clients / devices: general articles, their customers' articles, and articles on their devices
+const docAgentSeen = (id) => { const a = get('SELECT id, client_id FROM agents WHERE id=?', id); return !!a && deviceInScope(a); };
+function docVisible(d) {
+  if (!userAccess()) return true;
+  if (d.client_id != null && inScope(d.client_id)) return true;
+  if (d.agent_ids.some(docAgentSeen)) return true;
+  return d.client_id == null && !d.agent_ids.length;
+}
+/** May the user write an article with these targets? (limited users: only within what they see) */
+function checkDocTarget(v) {
+  if (!userAccess()) return;
+  let agents = [];
+  try { agents = JSON.parse(v.agent_ids || '[]'); } catch { /* none */ }
+  if (agents.some((id) => !docAgentSeen(id))) throw new HttpError(404, 'Device not found');
+  // the client: one they have in full, or the client of a device they were given
+  if (v.client_id != null && !inScope(v.client_id) && !agents.some((id) => get('SELECT client_id FROM agents WHERE id=?', id)?.client_id === v.client_id)) {
+    throw new HttpError(404, 'Client not found');
+  }
+  if (v.client_id == null && !agents.length) throw new HttpError(403, 'Only users who see every client can write general articles');
+}
 route('GET', '/api/docs', (ctx) => {
   need(ctx);
   const cid = ctx.query.get('client_id'), aid = ctx.query.get('agent_id');
@@ -111,14 +147,15 @@ route('GET', '/api/docs', (ctx) => {
     const a = loadAgent(aid);
     list = list.filter((d) => d.agent_ids.includes(a.id) || (d.client_id && d.client_id === a.client_id && !d.agent_ids.length));
   }
-  return list;
+  return list.filter(docVisible);
 });
 route('GET', '/api/docs/:id', (ctx) => {
   need(ctx);
   const d = get(`${DOC_SELECT} WHERE d.id=?`, Number(ctx.params.id));
-  if (!d) throw new HttpError(404, 'Article not found');
+  if (!d || !docVisible(presentDoc(d))) throw new HttpError(404, 'Article not found');
   const doc = presentDoc(d);
-  doc.devices = doc.agent_ids.length ? all(`SELECT id, hostname, platform FROM agents WHERE id IN (${doc.agent_ids.map(() => '?').join(',')})`, ...doc.agent_ids) : [];
+  doc.devices = doc.agent_ids.length ? all(`SELECT id, hostname, platform, client_id FROM agents WHERE id IN (${doc.agent_ids.map(() => '?').join(',')})`, ...doc.agent_ids)
+    .filter((a) => deviceInScope(a)).map(({ client_id, ...a }) => a) : [];
   return doc;
 });
 function cleanDoc(b) {
@@ -132,6 +169,7 @@ function cleanDoc(b) {
 route('POST', '/api/docs', (ctx) => {
   const u = need(ctx, 'tech');
   const v = cleanDoc(ctx.body);
+  checkDocTarget(v);
   const t = Date.now();
   const r = run('INSERT INTO doc_articles(client_id, title, body, category, agent_ids, updated_by, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)', v.client_id, v.title, v.body, v.category, v.agent_ids, u.username, t, t);
   audit(u.username, 'doc.create', v.title);
@@ -140,8 +178,9 @@ route('POST', '/api/docs', (ctx) => {
 route('PUT', '/api/docs/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const d = get('SELECT * FROM doc_articles WHERE id=?', Number(ctx.params.id));
-  if (!d) throw new HttpError(404, 'Article not found');
+  if (!d || !docVisible(presentDoc(d))) throw new HttpError(404, 'Article not found');
   const v = cleanDoc({ ...presentDoc(d), ...ctx.body });
+  checkDocTarget(v);
   run('UPDATE doc_articles SET client_id=?, title=?, body=?, category=?, agent_ids=?, updated_by=?, updated_at=? WHERE id=?', v.client_id, v.title, v.body, v.category, v.agent_ids, u.username, Date.now(), d.id);
   audit(u.username, 'doc.update', v.title);
   return presentDoc(get(`${DOC_SELECT} WHERE d.id=?`, d.id));
@@ -150,6 +189,7 @@ route('DELETE', '/api/docs/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const d = get('SELECT * FROM doc_articles WHERE id=?', Number(ctx.params.id));
   if (!d) throw new HttpError(404, 'Article not found');
+  checkDocTarget({ client_id: d.client_id, agent_ids: d.agent_ids || '[]' });
   run('DELETE FROM doc_articles WHERE id=?', d.id);
   audit(u.username, 'doc.delete', d.title);
   return { ok: true };
@@ -159,10 +199,12 @@ route('DELETE', '/api/docs/:id', (ctx) => {
 
 const CRED_SELECT = `SELECT cr.id, cr.client_id, cr.agent_id, cr.name, cr.username, cr.url, cr.notes, cr.updated_by, cr.created_at, cr.updated_at,
   cr.secret IS NOT NULL AS has_secret, c.name AS client_name, a.hostname FROM credentials cr LEFT JOIN clients c ON c.id=cr.client_id LEFT JOIN agents a ON a.id=cr.agent_id`;
+// users limited to some clients / devices: passwords of their whole clients, plus those attached to devices they can see
+const credSeen = (c) => inScope(c.client_id) || (!!c.agent_id && deviceInScope(c.agent_id, get('SELECT client_id FROM agents WHERE id=?', c.agent_id)?.client_id ?? null));
 route('GET', '/api/credentials', (ctx) => {
   need(ctx, 'tech');
   const cid = ctx.query.get('client_id'), aid = ctx.query.get('agent_id');
-  const where = [], p = [];
+  const where = [`(${scopeSql('cr.client_id')} OR (a.id IS NOT NULL AND ${agentScopeSql('a')}))`], p = [];
   if (cid) { where.push('cr.client_id=?'); p.push(Number(cid)); }
   if (aid) { where.push('cr.agent_id=?'); p.push(String(aid)); }
   return all(`${CRED_SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY c.name, cr.name COLLATE NOCASE`, ...p).map((c) => ({ ...c, has_secret: !!c.has_secret }));
@@ -174,6 +216,7 @@ function cleanCred(b, prev) {
   const agentId = b.agent_id ? String(b.agent_id) : null;
   if (agentId) { const a = get('SELECT client_id FROM agents WHERE id=?', agentId); if (!a) throw new HttpError(400, 'Device not found'); clientId = a.client_id ?? clientId; }
   if (!clientId || !get('SELECT id FROM clients WHERE id=?', clientId)) throw new HttpError(400, 'Pick a client');
+  if (!credSeen({ client_id: clientId, agent_id: agentId })) throw new HttpError(403, 'That client or device is outside what you can see');
   const url = String(b.url || '').trim().slice(0, 500);
   if (url && !/^(https?|rdp|ssh|ftp|smb):\/\/|^[\w.-]+(:\d+)?(\/.*)?$/i.test(url)) throw new HttpError(400, 'That URL looks wrong');
   return {
@@ -194,7 +237,7 @@ route('POST', '/api/credentials', (ctx) => {
 route('PUT', '/api/credentials/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT * FROM credentials WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Password not found');
+  if (!c || !credSeen(c)) throw new HttpError(404, 'Password not found');
   const v = cleanCred({ ...c, secret: undefined, ...ctx.body }, c);
   run('UPDATE credentials SET client_id=?, agent_id=?, name=?, username=?, secret=?, url=?, notes=?, updated_by=?, updated_at=? WHERE id=?',
     v.client_id, v.agent_id, v.name, v.username, v.secret, v.url, v.notes, u.username, Date.now(), c.id);
@@ -204,7 +247,7 @@ route('PUT', '/api/credentials/:id', (ctx) => {
 route('POST', '/api/credentials/:id/reveal', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT cr.*, a.hostname FROM credentials cr LEFT JOIN agents a ON a.id=cr.agent_id WHERE cr.id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Password not found');
+  if (!c || !credSeen(c)) throw new HttpError(404, 'Password not found');
   let secret;
   try { secret = open(c.secret); } catch { throw new HttpError(500, "This password can't be decrypted: the vault key changed (VAULT_KEY or data/vault.key)"); }
   audit(u.username, 'credential.reveal', `${c.name}${c.hostname ? ` (${c.hostname})` : ''}`);
@@ -213,7 +256,7 @@ route('POST', '/api/credentials/:id/reveal', (ctx) => {
 route('DELETE', '/api/credentials/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT * FROM credentials WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Password not found');
+  if (!c || !credSeen(c)) throw new HttpError(404, 'Password not found');
   run('DELETE FROM credentials WHERE id=?', c.id);
   audit(u.username, 'credential.delete', c.name);
   return { ok: true };
@@ -303,7 +346,7 @@ route('DELETE', '/api/me/api-keys/:id', (ctx) => {
 route('PUT', '/api/contacts/:id/portal', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT * FROM contacts WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Contact not found');
+  if (!c || !inScope(c.client_id)) throw new HttpError(404, 'Contact not found');   // portal access: whole customers only
   const b = ctx.body;
   if (b.enabled === false) {
     run('UPDATE contacts SET portal_hash=NULL WHERE id=?', c.id);

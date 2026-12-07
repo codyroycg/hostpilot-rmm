@@ -390,7 +390,10 @@ All of these are under **Settings** in the console.
   - **Second factor:** SSO users get theirs from the identity provider.
 - **Who sees and does what (Settings → Users):**
   - **Role:** viewer, tech or admin.
-  - **Clients:** limits a user to some customers. Everything of other customers simply doesn't exist for them: devices, alerts, tickets, jobs, search and dashboard.
+  - **Whole clients:** limits a user to some customers. Everything of other customers simply doesn't exist for them: devices, alerts, tickets, jobs, search and dashboard.
+  - **Single devices:** tick individual devices (with a filter box) to give a user just those. They see the tickets, alerts, jobs, chats, screenshots, documents and vault passwords of those devices. Their clients show in the client list with only those devices. Client-wide things stay hidden: client tickets, enrollment tokens, adding contacts.
+  - **Both together:** the user sees the union. Nothing ticked in either list means everything. Admins always see everything.
+  - **Fleet-wide pages:** a user limited in either way doesn't get pages that span every customer: Patch manager, Monitors, Role monitoring, Policies, Automation (schedules), Network scans, Warranty and Reports. The menu hides them and the server refuses them.
   - **Per-action permissions for a tech:** remote control, terminal, file transfer, running scripts, and changing policies, monitors, groups and schedules.
   - **Fleet-wide switches:** under Security, these turn remote control, terminal or file transfer off for everybody.
 - **Disable account:** signs the user out everywhere at once and stops their API keys. Their history stays readable.

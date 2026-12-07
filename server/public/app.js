@@ -250,13 +250,16 @@ const NAV = [
   null, ['#/patching', 'Patch manager'], ['#/monitors', 'Monitors'], ['#/roles', 'Role monitoring'], ['#/policies', 'Policies'], ['#/scripts', 'Scripts'], ['#/automation', 'Automation'], ['#/jobs', 'Job history'], ['#/software', 'Software'], ['#/network', 'Network'],
   null, ['#/docs', 'Documentation'], ['#/warranty', 'Warranty'], ['#/reports', 'Reports'], ['#/settings', 'Settings'],
 ];
+// fleet-wide pages that users limited to some clients or devices don't get (the server refuses them too)
+const LIMITED_HIDDEN = ['#/patching', '#/monitors', '#/roles', '#/policies', '#/automation', '#/network', '#/warranty', '#/reports'];
+const hiddenForMe = (hash) => !!state.user?.limited && LIMITED_HIDDEN.some((p) => hash === p || hash.startsWith(p + '/'));
 
 function renderShell() {
   $('#root').innerHTML = `<div class="app">
     <aside class="sidebar" id="sidebar">
       <div class="brand"><img src="/favicon.svg" alt="">HostPilot RMM</div>
       <div id="nav-fav"></div>
-      <nav class="nav">${NAV.map((n) => (n ? `<a href="${n[0]}" data-nav="${n[0]}">${n[1]}${n[2] ? `<span class="badge hidden" id="nav-${n[2]}"></span>` : ''}</a>` : '<div class="sep"></div>')).join('')}
+      <nav class="nav">${NAV.filter((n) => !n || !hiddenForMe(n[0])).map((n) => (n ? `<a href="${n[0]}" data-nav="${n[0]}">${n[1]}${n[2] ? `<span class="badge hidden" id="nav-${n[2]}"></span>` : ''}</a>` : '<div class="sep"></div>')).join('')}
         ${window.HostPilotApp ? '<a href="#" data-action="app-settings">Phone app settings</a>' : ''}</nav>
     </aside>
     <div class="sidebar-scrim" data-action="toggle-menu"></div>
@@ -341,6 +344,7 @@ async function router() {
     a.classList.toggle('active', n === '#/' ? hash === '#/' || hash === '' : hash.startsWith(n));
   });
   if (!r) { view.innerHTML = '<div class="card">Page not found.</div>'; return; }
+  if (hiddenForMe(hash)) { $('#page-title').textContent = r[2]; view.innerHTML = '<div class="card">This page covers every client, so it is not available to users limited to some clients or devices.</div>'; return; }
   $('#page-title').textContent = r[2];
   document.title = `${r[2]} · HostPilot RMM`;
   state.pageAbort?.abort();
@@ -3565,24 +3569,40 @@ function settingsFields(el, s) {
 
 // ---- Settings → Users: roles, customer scope, per-action permissions, 2FA, disable ----
 async function settingsUsers(el) {
-  const [users, clients, PERM] = await Promise.all([api('GET', '/api/users'), api('GET', '/api/clients'), api('GET', '/api/permissions')]);
+  const [users, clients, PERM, devices] = await Promise.all([api('GET', '/api/users'), api('GET', '/api/clients'), api('GET', '/api/permissions'), api('GET', '/api/agents')]);
   const cname = (id) => clients.find((c) => c.id === id)?.name || `#${id}`;
+  const sees = (u) => {
+    if (u.role === 'admin' || (!u.scope?.length && !u.devices?.length)) return 'everything';
+    const devs = (u.devices || []).map((id) => devices.find((d) => d.id === id)).filter(Boolean);
+    return [...(u.scope || []).map((id) => esc(cname(id))),
+      ...(devs.length > 3 ? [`${devs.length} devices`] : devs.map((d) => `<span class="mono">${esc(d.hostname)}</span>`))].join(', ') || 'nothing';
+  };
   el.innerHTML = `<div class="card flush"><div class="row" style="justify-content:space-between;padding:12px 14px 0"><h2 style="margin:0">Users</h2><button class="btn sm primary" id="user-new">+ Add user</button></div>
-    <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Clients</th><th>Restrictions</th><th>2FA</th><th>Last sign-in</th><th></th></tr></thead><tbody>
+    <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Sees</th><th>Restrictions</th><th>2FA</th><th>Last sign-in</th><th></th></tr></thead><tbody>
     ${users.map((u) => `<tr class="${u.disabled ? 'muted' : ''}"><td><strong>${esc(u.username)}</strong>${u.disabled ? ` ${badge('disabled', 'bad')}` : ''}${u.sso ? ` ${badge('SSO', 'info')}` : ''}<div class="small muted">${esc(u.email || '')}</div></td>
-      <td>${esc(u.role)}</td><td class="small">${u.role === 'admin' ? 'all' : u.scope?.length ? u.scope.map((id) => esc(cname(id))).join(', ') : 'all'}</td>
+      <td>${esc(u.role)}</td><td class="small">${sees(u)}</td>
       <td class="small">${u.role === 'viewer' ? 'read-only' : u.role === 'admin' ? '—' : Object.keys(u.perms || {}).map((k) => `no ${esc(k)}`).join(', ') || '—'}</td>
       <td>${u.totp_on ? badge('on', 'ok') : badge('off', 'muted')}</td><td class="small">${u.last_login ? fmtAgo(u.last_login) : 'never'}</td>
       <td class="right nowrap"><button class="btn sm" data-user-edit="${u.id}">Edit</button></td></tr>`).join('')}
     </tbody></table></div></div>`;
   const edit = async (u) => {
     const isNew = !u;
-    u = u || { role: 'tech', scope: [], perms: {} };
+    u = u || { role: 'tech', scope: [], devices: [], perms: {} };
+    // devices grouped by client, for picking single devices
+    const groups = [...clients.map((c) => [c.id, c.name]), [null, 'No client']]
+      .map(([id, name]) => [id, name, devices.filter((d) => (d.client_id ?? null) === id)]).filter(([, , list]) => list.length);
+    const picked = new Set(u.devices || []);
     const pending = formModal(isNew ? 'Add user' : `User ${u.username}`, `
       <div class="form-grid">${isNew ? '<div class="field"><label>Username</label><input name="username" required></div><div class="field"><label>Password (min 10)</label><input name="password" type="password" minlength="10" autocomplete="new-password" required></div>' : ''}
         <div class="field"><label>Email</label><input name="email" type="email" value="${esc(u.email || '')}"></div>
         <div class="field"><label>Role</label><select name="role">${[['viewer', 'viewer: sees, changes nothing'], ['tech', 'tech: works on devices'], ['admin', 'admin: everything']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
-      <div class="field"><label>Clients this user sees (none ticked = all; admins always see all)</label><div class="checkgrid">${clients.map((c) => `<label class="check"><input type="checkbox" name="scope" data-multi="1" value="${c.id}" ${u.scope?.includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<span class="small muted">No clients yet</span>'}</div></div>
+      <p class="small muted" style="margin:4px 0 8px">What this user sees: the devices of the clients ticked below, plus the single devices ticked under them. Nothing ticked in either list = everything. Admins always see everything.</p>
+      <div class="field"><label>Whole clients <span class="muted">(all their devices, tickets and contacts, now and later)</span></label><div class="checkgrid">${clients.map((c) => `<label class="check"><input type="checkbox" name="scope" data-multi="1" value="${c.id}" ${u.scope?.includes(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') || '<span class="small muted">No clients yet</span>'}</div></div>
+      <div class="field"><label>Single devices <span class="muted">(<span id="ud-count">${picked.size}</span> ticked; their tickets too)</span></label>
+        <input type="search" id="ud-q" placeholder="Filter devices by name, client or OS…" style="margin-bottom:6px">
+        <div id="ud-list" style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:4px 10px">${groups.map(([cid, name, list]) => `<div class="ud-group" data-client="${cid ?? ''}">
+          <div class="small muted" style="margin:6px 0 2px;font-weight:600">${esc(name)} <span class="ud-covered" hidden>· all included (whole client ticked)</span></div>
+          ${list.map((d) => `<label class="check ud-dev" data-text="${esc(`${d.hostname} ${name} ${d.os_name || ''} ${d.platform}`.toLowerCase())}"><input type="checkbox" name="devices" data-multi="1" value="${d.id}" ${picked.has(d.id) ? 'checked' : ''}> ${statusDot(d)}${esc(d.hostname)} <span class="small muted">${esc(d.os_name || d.platform || '')}</span></label>`).join('')}</div>`).join('') || '<span class="small muted">No devices yet</span>'}</div></div>
       <div class="field"><label>Tech may (untick to take away)</label>${Object.entries(PERM).map(([k, l]) => `<label class="check"><input type="checkbox" name="perm_${k}" ${u.perms?.[k] === false ? '' : 'checked'}> ${esc(l)}</label>`).join('')}</div>
       ${isNew ? '' : `<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:8px">
         <button type="button" class="btn sm" data-uact="password">Reset password</button>
@@ -3592,10 +3612,33 @@ async function settingsUsers(el) {
         <button type="button" class="btn sm danger" data-uact="delete">Delete</button>` : ''}</div>`}`, {
       wide: true, okLabel: isNew ? 'Add user' : 'Save', submit: (d) => {
         const perms = Object.fromEntries(Object.keys(PERM).map((k) => [k, !!d[`perm_${k}`]]));
-        const body = { email: d.email, role: d.role, scope: (d.scope || []).map(Number), perms };
+        const body = { email: d.email, role: d.role, scope: (d.scope || []).map(Number), devices: d.devices || [], perms };
         return isNew ? api('POST', '/api/users', { ...body, username: d.username, password: d.password }) : api('PUT', `/api/users/${u.id}`, body);
       },
     });
+    // device picker: filter, count, and show which clients already include all their devices
+    const dlg = $('#modal-root .modal');
+    const syncPicker = () => {
+      if (!dlg) return;
+      const whole = new Set($$('input[name="scope"]:checked', dlg).map((x) => x.value));
+      $$('.ud-group', dlg).forEach((g) => {
+        const on = whole.has(g.dataset.client);
+        g.querySelector('.ud-covered').hidden = !on;
+        g.style.opacity = on ? '0.55' : '';
+      });
+      const n = $$('input[name="devices"]:checked', dlg).length;
+      if ($('#ud-count', dlg)) $('#ud-count', dlg).textContent = n;
+    };
+    dlg?.addEventListener('change', syncPicker);
+    $('#ud-q', dlg)?.addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      $$('.ud-group', dlg).forEach((g) => {
+        let any = false;
+        $$('.ud-dev', g).forEach((l) => { const show = !q || l.dataset.text.includes(q); l.style.display = show ? '' : 'none'; any = any || show; });
+        g.style.display = any ? '' : 'none';
+      });
+    });
+    syncPicker();
     // account actions inside the dialog (this dialog only)
     $('#modal-root .modal')?.addEventListener('click', guard(async (e) => {
       const act = e.target.closest('[data-uact]')?.dataset.uact;

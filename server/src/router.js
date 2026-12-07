@@ -20,7 +20,7 @@ export function match(method, pathname) {
     if (r.method !== method) { methodMismatch = true; continue; }
     const params = {};
     r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
-    return { handler: r.handler, params, opts: r.opts };
+    return { handler: r.handler, params, opts: r.opts, method: r.method, pattern: r.pattern };
   }
   if (methodMismatch) throw new HttpError(405, 'Method not allowed');
   return null;

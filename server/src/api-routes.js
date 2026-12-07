@@ -21,7 +21,7 @@ import { techSend, techRead, conversations, unreadSummary } from './chat.js';
 import { getTask, buildTask, baseName, supportsTask } from './task-catalog.js';
 import { normMac, isPrivateV4, wakeOnLan, agentWakeTarget } from './wol.js';
 import { createTransfer, getTransfer, receiveInto, sendFile, removeTransfer } from './transfers.js';
-import { inScope, scopeSql, userScope, requirePerm, permsFor, PERMS, newTotpSecret, verifyTotp, totpUri } from './security.js';
+import { inScope, scopeSql, userScope, userAccess, deviceInScope, agentScopeSql, clientSeenSql, requirePerm, permsFor, PERMS, newTotpSecret, verifyTotp, totpUri } from './security.js';
 import { sendMail, parseAddresses, mailQuietly } from './mailer.js';
 import { open as vaultOpen } from './vault.js';
 import { wakeAgent } from './jobs.js';
@@ -42,10 +42,10 @@ function parseCookies(req) {
 }
 
 /** API keys ("Authorization: Bearer hpk_…"): act as their owner, capped at the role chosen for the key. */
-const userFields = (u) => ({ scope: JSON.parse(u.scope || 'null'), perms: JSON.parse(u.perms || '{}') });
+const userFields = (u) => ({ scope: JSON.parse(u.scope || 'null'), devices: JSON.parse(u.devices || 'null'), perms: JSON.parse(u.perms || '{}') });
 
 function apiKeyUser(tok) {
-  const k = get(`SELECT k.id, k.role AS key_role, k.expires_at, k.last_used, u.id AS uid, u.username, u.role, u.scope, u.perms, u.disabled FROM api_keys k
+  const k = get(`SELECT k.id, k.role AS key_role, k.expires_at, k.last_used, u.id AS uid, u.username, u.role, u.scope, u.devices, u.perms, u.disabled FROM api_keys k
                  JOIN users u ON u.id=k.user_id WHERE k.token_hash=?`, sha256(tok));
   if (!k || k.disabled || (k.expires_at && k.expires_at < Date.now())) return null;
   if (!k.last_used || Date.now() - k.last_used > 60000) run('UPDATE api_keys SET last_used=? WHERE id=?', Date.now(), k.id);
@@ -58,7 +58,7 @@ export function sessionUser(req) {
   if (/^Bearer hpk_[a-f0-9]{40}$/.test(auth)) return apiKeyUser(auth.slice(7));
   const tok = parseCookies(req)[SESSION_COOKIE];
   if (!tok) return null;
-  const s = get(`SELECT u.id, u.username, u.role, u.scope, u.perms, u.disabled, u.totp_on, u.sso_subject, s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id
+  const s = get(`SELECT u.id, u.username, u.role, u.scope, u.devices, u.perms, u.disabled, u.totp_on, u.sso_subject, s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id
                  WHERE s.token_hash=?`, sha256(tok));
   if (!s || s.disabled || s.expires_at < Date.now()) return null;
   // sliding expiry
@@ -169,7 +169,7 @@ route('GET', '/api/me', (ctx) => {
   const u = need(ctx);
   const row = get('SELECT email, totp_on FROM users WHERE id=?', u.id) || {};
   const s = getSettings();
-  return { ...u, email: row.email || '', totp_on: !!row.totp_on, can: permsFor(u), require_2fa: !!s.require_2fa, approval_devices: s.approval_devices || 0 };
+  return { ...u, email: row.email || '', totp_on: !!row.totp_on, can: permsFor(u), limited: !!userAccess(u), require_2fa: !!s.require_2fa, approval_devices: s.approval_devices || 0 };
 });
 route('PUT', '/api/me', (ctx) => {
   const u = need(ctx);
@@ -247,7 +247,7 @@ const AGENT_SELECT = `SELECT a.*, c.name AS client_name, ct.name AS contact_name
 export function loadAgent(id) {
   const a = get(`${AGENT_SELECT} WHERE a.id=?`, id);
   // a device of a customer the user isn't allowed to see doesn't exist for them
-  if (!a || !inScope(a.client_id)) throw new HttpError(404, 'Device not found');
+  if (!a || !deviceInScope(a)) throw new HttpError(404, 'Device not found');
   return a;
 }
 
@@ -258,7 +258,8 @@ route('GET', '/api/dashboard', (ctx) => {
   const now = Date.now();
   const since = now - 86400000;
   const s = getSettings();
-  const agents = all(`${AGENT_SELECT} WHERE ${scopeSql('a.client_id')}`).map(presentAgent);
+  const limited = !!userAccess(u);
+  const agents = all(`${AGENT_SELECT} WHERE ${agentScopeSql('a')}`).map(presentAgent);
   const online = agents.filter((a) => a.online);
   // the small device summary the dashboard lists use
   const brief = (a, extra = {}) => ({ id: a.id, hostname: a.hostname, platform: a.platform, online: a.online, maintenance: a.maintenance,
@@ -267,9 +268,9 @@ route('GET', '/api/dashboard', (ctx) => {
   const count = (list, fn) => list.filter(fn).length;
   const avg = (list, key) => { const v = list.map((a) => a[key]).filter((x) => x != null); return v.length ? v.reduce((p, c) => p + c, 0) / v.length : null; };
 
-  const jobStats = all(`SELECT j.status, COUNT(*) AS n FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.created_at>? AND ${scopeSql('a.client_id')} GROUP BY j.status`, since);
+  const jobStats = all(`SELECT j.status, COUNT(*) AS n FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.created_at>? AND ${agentScopeSql('a')} GROUP BY j.status`, since);
   const alertRows = all(`SELECT al.*, a.hostname FROM alerts al JOIN agents a ON a.id=al.agent_id
-                         WHERE al.status IN ('open','ack') AND ${scopeSql('a.client_id')} ORDER BY (al.severity='critical') DESC, al.updated_at DESC`);
+                         WHERE al.status IN ('open','ack') AND ${agentScopeSql('a')} ORDER BY (al.severity='critical') DESC, al.updated_at DESC`);
 
   // latest network rate per device (from the last check-in within 10 minutes)
   const net = all(`SELECT m.agent_id, m.net_rx, m.net_tx FROM metrics m
@@ -280,16 +281,16 @@ route('GET', '/api/dashboard', (ctx) => {
     net_rx: netById.get(a.id).net_rx, net_tx: netById.get(a.id).net_tx }));
 
   // fleet trend: per hour over 24 h, devices reporting + average CPU / memory
-  const trend = all(`SELECT (ts/3600000)*3600000 AS ts, COUNT(DISTINCT agent_id) AS devices, AVG(cpu) AS cpu, AVG(mem) AS mem,
-                     AVG(net_rx+net_tx) * COUNT(DISTINCT CASE WHEN net_rx IS NOT NULL THEN agent_id END) AS net
-                     FROM metrics WHERE ts>? GROUP BY ts/3600000 ORDER BY 1`, since);
+  const trend = all(`SELECT (m.ts/3600000)*3600000 AS ts, COUNT(DISTINCT m.agent_id) AS devices, AVG(m.cpu) AS cpu, AVG(m.mem) AS mem,
+                     AVG(m.net_rx+m.net_tx) * COUNT(DISTINCT CASE WHEN m.net_rx IS NOT NULL THEN m.agent_id END) AS net
+                     FROM metrics m JOIN agents a ON a.id=m.agent_id WHERE m.ts>? AND ${agentScopeSql('a')} GROUP BY m.ts/3600000 ORDER BY 1`, since);
 
   // patching
   const scanned = agents.filter((a) => a.updates_checked_at);
   const staleScan = now - Math.max(1, s.update_scan_hours || 24) * 3 * 3600000;
 
   // clients
-  const clients = all(`SELECT id, name FROM clients WHERE ${scopeSql('id')} ORDER BY name COLLATE NOCASE`).map((c) => {
+  const clients = all(`SELECT id, name FROM clients WHERE ${clientSeenSql('id')} ORDER BY name COLLATE NOCASE`).map((c) => {
     const list = agents.filter((a) => a.client_id === c.id);
     return { id: c.id, name: c.name, devices: list.length, online: count(list, (a) => a.online), alerts: list.reduce((p, a) => p + (a.open_alerts || 0), 0),
       patches: list.reduce((p, a) => p + (a.pending_updates || 0), 0) };
@@ -335,7 +336,7 @@ route('GET', '/api/dashboard', (ctx) => {
       clients: clients.length, unassigned,
       open_alerts: alertRows.length, critical_alerts: count(alertRows, (a) => a.severity === 'critical'),
       users: get('SELECT COUNT(*) AS n FROM users').n, scripts: get('SELECT COUNT(*) AS n FROM scripts').n,
-      software_titles: get('SELECT COUNT(DISTINCT name) AS n FROM software').n,
+      software_titles: get(`SELECT COUNT(DISTINCT sw.name) AS n FROM software sw JOIN agents a ON a.id=sw.agent_id WHERE ${agentScopeSql('a')}`).n,
     },
     resources: {
       avg_cpu: avg(online, 'cpu_pct'), avg_mem: avg(online, 'mem_pct'), avg_disk: avg(agents, 'disk_pct'),
@@ -362,16 +363,17 @@ route('GET', '/api/dashboard', (ctx) => {
     },
     agents: { current: agents.length - outdated.length, outdated: outdated.length, offline: count(agents, (a) => !a.online) },
     servers, workstations,
-    net_devices: all('SELECT type, COUNT(*) AS n, SUM(online) AS online FROM net_devices GROUP BY type'),
+    // fleet-wide parts (network scans, policies, schedules) aren't shown to users limited to some clients / devices
+    net_devices: limited ? [] : all('SELECT type, COUNT(*) AS n, SUM(online) AS online FROM net_devices GROUP BY type'),
     device_classes: ['desktop', 'laptop', 'server', 'vm', 'phone', 'tablet', 'firewall', 'appliance'].map((c) => ({ class: c, n: count(agents, (a) => a.device_class === c), online: count(agents, (a) => a.device_class === c && a.online) }))
       .filter((c) => c.n || !['phone', 'tablet', 'firewall', 'appliance'].includes(c.class)), // these only once there are some
-    compliance: (() => {
+    compliance: limited ? null : (() => {
       const pols = all('SELECT * FROM policies WHERE enabled=1');
       const s = { policies: pols.length, compliant: 0, non_compliant: 0, not_checked: 0 };
       for (const p of pols) { const c = policyCompliance(p); s.compliant += c.compliant; s.non_compliant += c.non_compliant; s.not_checked += c.not_checked; }
       return s;
     })(),
-    networks: get('SELECT COUNT(*) AS n FROM networks').n,
+    networks: limited ? 0 : get('SELECT COUNT(*) AS n FROM networks').n,
     problem_devices: count(agents, (a) => worst.has(a.id) || !a.online),
     health: {
       long_uptime: longUp.sort((x, y) => x.boot_time - y.boot_time).slice(0, 6).map((a) => brief(a, { boot_time: a.boot_time })),
@@ -386,10 +388,10 @@ route('GET', '/api/dashboard', (ctx) => {
     jobs_24h: Object.fromEntries(jobStats.map((r) => [r.status, r.n])),
     recent_alerts: alertRows.slice(0, 8),
     recent_jobs: all(`SELECT j.id, j.batch_id, j.name, j.status, j.created_at, j.created_by, a.hostname, j.agent_id
-                      FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE ${scopeSql('a.client_id')} ORDER BY j.created_at DESC LIMIT 8`),
+                      FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE ${agentScopeSql('a')} ORDER BY j.created_at DESC LIMIT 8`),
     failed_jobs: all(`SELECT j.id, j.name, j.status, j.created_at, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id
-                      WHERE j.created_at>? AND j.status IN ('failed','timeout','lost') AND ${scopeSql('a.client_id')} ORDER BY j.created_at DESC LIMIT 5`, since),
-    schedules: all(`SELECT s.id, s.name, s.interval_minutes, s.last_run, s.enabled, sc.name AS script FROM schedules s
+                      WHERE j.created_at>? AND j.status IN ('failed','timeout','lost') AND ${agentScopeSql('a')} ORDER BY j.created_at DESC LIMIT 5`, since),
+    schedules: limited ? [] : all(`SELECT s.id, s.name, s.interval_minutes, s.last_run, s.enabled, sc.name AS script FROM schedules s
                     JOIN scripts sc ON sc.id=s.script_id WHERE s.enabled=1`)
       .map((x) => ({ ...x, next_run: (x.last_run || 0) + x.interval_minutes * 60000 }))
       .sort((x, y) => x.next_run - y.next_run).slice(0, 6),
@@ -401,9 +403,10 @@ route('GET', '/api/dashboard', (ctx) => {
 
 route('GET', '/api/clients', (ctx) => {
   need(ctx);
-  const rows = all(`SELECT c.*, (SELECT COUNT(*) FROM agents a WHERE a.client_id=c.id) AS device_count
-                    FROM clients c WHERE ${scopeSql('c.id')} ORDER BY c.name COLLATE NOCASE`);
-  const online = all('SELECT client_id, last_seen, id, platform FROM agents');
+  // users limited to single devices see those devices' clients, counting only the devices they may see
+  const rows = all(`SELECT c.*, (SELECT COUNT(*) FROM agents a WHERE a.client_id=c.id AND ${agentScopeSql('a')}) AS device_count
+                    FROM clients c WHERE ${clientSeenSql('c.id')} ORDER BY c.name COLLATE NOCASE`);
+  const online = all(`SELECT client_id, last_seen, id, platform FROM agents a WHERE ${agentScopeSql('a')}`);
   for (const c of rows) {
     c.online_count = online.filter((a) => a.client_id === c.id && (isPolling(a.id) || Date.now() - a.last_seen < onlineWindow(a))).length;
   }
@@ -423,9 +426,12 @@ route('POST', '/api/clients', (ctx) => {
 route('GET', '/api/clients/:id', (ctx) => {
   need(ctx);
   const c = get('SELECT * FROM clients WHERE id=?', Number(ctx.params.id));
-  if (!c || !inScope(c.id)) throw new HttpError(404, 'Client not found');
-  c.devices = all(`${AGENT_SELECT} WHERE a.client_id=? ORDER BY a.hostname COLLATE NOCASE`, c.id).map(presentAgent);
-  c.tokens = ROLE_RANK[ctx.user.role] >= ROLE_RANK.tech
+  // whole customer, or only some of its devices (then: just those devices, no enrollment tokens)
+  const whole = !!c && inScope(c.id);
+  if (!c || (!whole &&!get(`SELECT 1 FROM agents a WHERE a.client_id=? AND ${agentScopeSql('a')}`, c.id))) throw new HttpError(404, 'Client not found');
+  c.devices = all(`${AGENT_SELECT} WHERE a.client_id=? AND ${agentScopeSql('a')} ORDER BY a.hostname COLLATE NOCASE`, c.id).map(presentAgent);
+  c.limited = !whole;
+  c.tokens = whole && ROLE_RANK[ctx.user.role] >= ROLE_RANK.tech
     ? all('SELECT * FROM enroll_tokens WHERE client_id=? ORDER BY created_at DESC', c.id) : [];
   c.server_url = publicUrl(ctx.req);
   c.android_agent = ANDROID_AGENT.available;
@@ -476,7 +482,7 @@ route('DELETE', '/api/tokens/:token', (ctx) => {
 
 route('GET', '/api/agents', (ctx) => {
   need(ctx);
-  return all(`${AGENT_SELECT} WHERE ${scopeSql('a.client_id')} ORDER BY a.hostname COLLATE NOCASE`).map(presentAgent);
+  return all(`${AGENT_SELECT} WHERE ${agentScopeSql('a')} ORDER BY a.hostname COLLATE NOCASE`).map(presentAgent);
 });
 
 route('GET', '/api/agents/:id', (ctx) => {
@@ -501,6 +507,17 @@ route('PUT', '/api/agents/:id', (ctx) => {
   const b = ctx.body;
   const clientId = b.client_id === undefined ? a.client_id : (b.client_id ? Number(b.client_id) : null);
   if (clientId && !get('SELECT id FROM clients WHERE id=?', clientId)) throw new HttpError(400, 'Unknown client');
+  // users limited to some clients / devices: moving a device needs both customers in full; contacts and the device
+  // it depends on must be ones they can see
+  if (userAccess() && clientId !== a.client_id && (!inScope(a.client_id) || !inScope(clientId))) throw new HttpError(403, 'Moving this device to another client needs access to both clients');
+  if (userAccess() && b.contact_id) {
+    const ct = get('SELECT client_id FROM contacts WHERE id=?', Number(b.contact_id));
+    if (ct && !inScope(ct.client_id) && ct.client_id !== clientId) throw new HttpError(400, 'Unknown contact');
+  }
+  if (userAccess() && b.parent_id) {
+    const p = get('SELECT id, client_id FROM agents WHERE id=?', String(b.parent_id));
+    if (p && !deviceInScope(p)) throw new HttpError(400, 'Pick another device it depends on');
+  }
   run('UPDATE agents SET client_id=?, notes=?, maintenance=? WHERE id=?', clientId,
     b.notes === undefined ? a.notes : String(b.notes), b.maintenance === undefined ? a.maintenance : (b.maintenance ? 1 : 0), a.id);
   if (b.maintenance) run("UPDATE alerts SET status='resolved', resolved_at=? WHERE agent_id=? AND status IN ('open','ack')", Date.now(), a.id);
@@ -617,7 +634,7 @@ route('GET', '/api/software', (ctx) => {
   const q = `%${String(ctx.query.get('q') || '').trim()}%`;
   return all(`SELECT s.name, s.version, s.publisher, a.id AS agent_id, a.hostname, c.name AS client_name
               FROM software s JOIN agents a ON a.id=s.agent_id LEFT JOIN clients c ON c.id=a.client_id
-              WHERE s.name LIKE ? AND ${scopeSql('a.client_id')} ORDER BY s.name COLLATE NOCASE, a.hostname LIMIT 1000`, q);
+              WHERE s.name LIKE ? AND ${agentScopeSql('a')} ORDER BY s.name COLLATE NOCASE, a.hostname LIMIT 1000`, q);
 });
 
 // ---------- jobs ----------
@@ -628,7 +645,7 @@ route('POST', '/api/jobs', (ctx) => {
   const b = ctx.body;
   const ids = Array.isArray(b.agent_ids) ? b.agent_ids.map(String) : [];
   if (!ids.length) throw new HttpError(400, 'Select at least one device');
-  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && inScope(a.client_id));
+  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && deviceInScope(a));
   if (!agents.length) throw new HttpError(404, 'Device not found');
   let name, shell, body, timeout, scriptId = null, script = null;
   if (b.script_id) {
@@ -664,7 +681,7 @@ route('GET', '/api/approvals', (ctx) => {
   need(ctx, 'tech');
   return all(`SELECT j.batch_id, j.name, j.created_by, MIN(j.created_at) AS created_at, COUNT(*) AS devices, GROUP_CONCAT(a.hostname, ', ') AS hosts,
               MAX(j.display_body) AS display_body, MAX(j.body) AS body, MAX(j.shell) AS shell
-              FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.status='pending_approval' AND ${scopeSql('a.client_id')} GROUP BY j.batch_id ORDER BY created_at`)
+              FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.status='pending_approval' AND ${agentScopeSql('a')} GROUP BY j.batch_id ORDER BY created_at`)
     .map((x) => ({ ...x, body: x.display_body ?? x.body, display_body: undefined, hosts: String(x.hosts || '').split(', ').slice(0, 20) }));
 });
 route('POST', '/api/approvals/:batch/:action', (ctx) => {
@@ -729,7 +746,7 @@ route('GET', '/api/jobs', (ctx) => {
   need(ctx);
   const batch = ctx.query.get('batch');
   const limit = clampInt(ctx.query.get('limit'), 1, 1000, 200);
-  const where = `WHERE ${scopeSql('a.client_id')}${batch ? ' AND j.batch_id=?' : ''}`;
+  const where = `WHERE ${agentScopeSql('a')}${batch ? ' AND j.batch_id=?' : ''}`;
   const params = batch ? [batch, limit] : [limit];
   return all(`SELECT j.id, j.batch_id, j.agent_id, j.name, j.shell, j.status, j.exit_code, j.created_by, j.created_at,
               j.sent_at, j.finished_at, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id ${where}
@@ -739,7 +756,7 @@ route('GET', '/api/jobs', (ctx) => {
 route('GET', '/api/jobs/:id', (ctx) => {
   need(ctx);
   const j = get('SELECT j.*, a.hostname, a.client_id AS a_client FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.id=?', ctx.params.id);
-  if (!j || !inScope(j.a_client)) throw new HttpError(404, 'Job not found');
+  if (!j || !deviceInScope(j.agent_id, j.a_client)) throw new HttpError(404, 'Job not found');
   delete j.secrets;
   if (j.display_body != null) j.body = j.display_body; // never show injected secrets
   delete j.display_body;
@@ -748,6 +765,8 @@ route('GET', '/api/jobs/:id', (ctx) => {
 
 route('POST', '/api/jobs/:id/cancel', (ctx) => {
   const u = need(ctx, 'tech');
+  const j = get('SELECT j.agent_id, a.client_id FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.id=?', ctx.params.id);
+  if (!j || !deviceInScope(j.agent_id, j.client_id)) throw new HttpError(404, 'Job not found');
   const r = run("UPDATE jobs SET status='cancelled', finished_at=? WHERE id=? AND status='queued'", Date.now(), ctx.params.id);
   if (!r.changes) throw new HttpError(409, 'Only queued jobs can be cancelled');
   audit(u.username, 'job.cancel', ctx.params.id);
@@ -898,7 +917,7 @@ route('GET', '/api/alerts', (ctx) => {
     all: ['1=1', []],
   }[status] || ['al.status=?', [status]];
   const days = clampInt(ctx.query.get('days'), 0, 3650, 0);
-  const where = [cond[0], scopeSql('a.client_id')];
+  const where = [cond[0], agentScopeSql('a')];
   const p = [...cond[1]];
   if (days) { where.push('al.created_at > ?'); p.push(t - days * 86400000); }
   return all(`SELECT al.*, a.hostname, a.site, c.name AS client_name FROM alerts al JOIN agents a ON a.id=al.agent_id
@@ -909,7 +928,7 @@ route('POST', '/api/alerts/:id/:action', (ctx) => {
   const u = need(ctx, 'tech');
   const { id, action } = ctx.params;
   const al = get('SELECT al.*, a.client_id AS a_client FROM alerts al JOIN agents a ON a.id=al.agent_id WHERE al.id=?', Number(id));
-  if (!al || !inScope(al.a_client)) throw new HttpError(404, 'Alert not found');
+  if (!al || !deviceInScope(al.agent_id, al.a_client)) throw new HttpError(404, 'Alert not found');
   const t = Date.now();
   if (action === 'ack') run("UPDATE alerts SET status='ack', ack_by=?, ack_at=?, updated_at=? WHERE id=? AND status='open'", u.username, t, t, al.id);
   else if (action === 'resolve') run("UPDATE alerts SET status='resolved', resolved_at=?, updated_at=?, resolved_by=? WHERE id=?", t, t, u.username, al.id);
@@ -1036,16 +1055,25 @@ route('GET', '/api/users', (ctx) => {
   const u = need(ctx);
   // technicians need the list for "assign to"; only admins see the account details
   if (u.role !== 'admin') return all('SELECT id, username, role FROM users WHERE disabled=0 OR disabled IS NULL ORDER BY username');
-  return all('SELECT id, username, role, email, disabled, totp_on, scope, perms, sso_subject, created_at, last_login FROM users ORDER BY username')
-    .map((x) => ({ ...x, disabled: !!x.disabled, totp_on: !!x.totp_on, sso: !!x.sso_subject, sso_subject: undefined, scope: JSON.parse(x.scope || '[]'), perms: JSON.parse(x.perms || '{}') }));
+  return all('SELECT id, username, role, email, disabled, totp_on, scope, devices, perms, sso_subject, created_at, last_login FROM users ORDER BY username')
+    .map((x) => ({ ...x, disabled: !!x.disabled, totp_on: !!x.totp_on, sso: !!x.sso_subject, sso_subject: undefined, scope: JSON.parse(x.scope || '[]'),
+      devices: JSON.parse(x.devices || '[]'), perms: JSON.parse(x.perms || '{}') }));
 });
 route('GET', '/api/permissions', (ctx) => { need(ctx); return PERMS; });
 
-/** scope: [client ids] (empty = all customers); perms: {remote:false, …} only the ones taken away */
+/**
+ * scope: [client ids] whole customers; devices: [agent ids] single devices on top (both empty = everything);
+ * perms: {remote:false, …} only the ones taken away
+ */
 function applyAccess(target, b) {
   if (b.scope !== undefined) {
     const ids = (Array.isArray(b.scope) ? b.scope : []).map(Number).filter((n) => Number.isInteger(n) && get('SELECT id FROM clients WHERE id=?', n));
     run('UPDATE users SET scope=? WHERE id=?', ids.length ? JSON.stringify(ids) : null, target.id);
+  }
+  if (b.devices !== undefined) {
+    const ids = [...new Set((Array.isArray(b.devices) ? b.devices : []).map((d) => String(d).toLowerCase()))]
+      .filter((d) => /^[0-9a-f-]{36}$/.test(d) && get('SELECT id FROM agents WHERE id=?', d));
+    run('UPDATE users SET devices=? WHERE id=?', ids.length ? JSON.stringify(ids) : null, target.id);
   }
   if (b.perms !== undefined) {
     const p = Object.fromEntries(Object.keys(PERMS).filter((k) => b.perms?.[k] === false).map((k) => [k, false]));
@@ -1100,7 +1128,7 @@ route('PUT', '/api/users/:id', (ctx) => {
   }
   if (ctx.body.sign_out) { revokeAccess(target.id); changes.push('signed out everywhere'); }
   if (ctx.body.reset_2fa) { run('UPDATE users SET totp_on=0, totp_secret=NULL WHERE id=?', target.id); changes.push('2FA reset'); }
-  if (ctx.body.scope !== undefined || ctx.body.perms !== undefined) changes.push('access changed');
+  if (ctx.body.scope !== undefined || ctx.body.devices !== undefined || ctx.body.perms !== undefined) changes.push('access changed');
   audit(u.username, 'user.update', `${target.username}${changes.length ? ` (${changes.join(', ')})` : ''}`);
   return { ok: true };
 });
@@ -1184,7 +1212,7 @@ route('POST', '/api/tasks', (ctx) => {
   const { task, args = {} } = ctx.body;
   const def = getTask(String(task || ''));
   const ids = Array.isArray(ctx.body.agent_ids) ? ctx.body.agent_ids.map(String) : [];
-  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && inScope(a.client_id));
+  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && deviceInScope(a));
   if (!agents.length) throw new HttpError(400, 'Select at least one device');
   // validate once per platform up front so errors surface instead of silently skipping
   for (const p of new Set(agents.map((a) => a.platform))) buildTask(task, p, args);
@@ -1278,7 +1306,7 @@ route('POST', '/api/agents/:id/update-agent', (ctx) => {
 route('POST', '/api/agents/update-agent', (ctx) => {
   const u = need(ctx, 'tech');
   const ids = Array.isArray(ctx.body.agent_ids) ? ctx.body.agent_ids.slice(0, 5000).map(String) : [];
-  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && inScope(a.client_id));
+  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && deviceInScope(a));
   if (!agents.length) throw new HttpError(400, 'No devices selected');
   return queueAgentUpdate(u, agents);
 });
@@ -1607,16 +1635,16 @@ route('GET', '/api/search', (ctx) => {
   const q = String(ctx.query.get('q') || '').trim().toLowerCase().slice(0, 100);
   if (!q) return { devices: [], clients: [], scripts: [], contacts: [] };
   const like = `%${q.replace(/[%_]/g, '')}%`;
-  const devices = all(`${AGENT_SELECT} WHERE ${scopeSql('a.client_id')} AND (lower(a.hostname) LIKE ? OR lower(a.id) LIKE ? OR a.ip_addrs LIKE ? OR lower(COALESCE(a.serial,'')) LIKE ?
+  const devices = all(`${AGENT_SELECT} WHERE ${agentScopeSql('a')} AND (lower(a.hostname) LIKE ? OR lower(a.id) LIKE ? OR a.ip_addrs LIKE ? OR lower(COALESCE(a.serial,'')) LIKE ?
                          OR lower(COALESCE(a.logged_user,'')) LIKE ? OR lower(COALESCE(a.public_ip,'')) LIKE ? OR lower(COALESCE(a.model,'')) LIKE ?)
                        ORDER BY (lower(a.hostname)=?) DESC, a.hostname COLLATE NOCASE LIMIT 12`, like, like, like, like, like, like, like, q)
     .map((a) => { const p = presentAgent(a); return { id: p.id, hostname: p.hostname, client_name: p.client_name, platform: p.platform, online: p.online, ip: p.ip_addrs[0] || '', logged_user: p.logged_user }; });
   return {
     devices,
-    clients: all(`SELECT id, name FROM clients WHERE lower(name) LIKE ? AND ${scopeSql('id')} ORDER BY name LIMIT 6`, like),
+    clients: all(`SELECT id, name FROM clients WHERE lower(name) LIKE ? AND ${clientSeenSql('id')} ORDER BY name LIMIT 6`, like),
     scripts: all('SELECT id, name, category, shell FROM scripts WHERE lower(name) LIKE ? OR lower(description) LIKE ? ORDER BY name LIMIT 8', like, like),
     contacts: all(`SELECT ct.id, ct.name, ct.email, ct.client_id, c.name AS client_name FROM contacts ct LEFT JOIN clients c ON c.id=ct.client_id
-                   WHERE (lower(ct.name) LIKE ? OR lower(COALESCE(ct.email,'')) LIKE ?) AND ${scopeSql('ct.client_id')} ORDER BY ct.name LIMIT 6`, like, like),
+                   WHERE (lower(ct.name) LIKE ? OR lower(COALESCE(ct.email,'')) LIKE ?) AND ${clientSeenSql('ct.client_id')} ORDER BY ct.name LIMIT 6`, like, like),
   };
 });
 
@@ -1635,13 +1663,13 @@ route('GET', '/api/contacts', (ctx) => {
   need(ctx);
   const cid = ctx.query.get('client_id');
   return all(`SELECT ct.*, c.name AS client_name, (SELECT COUNT(*) FROM agents a WHERE a.contact_id=ct.id) AS devices FROM contacts ct
-              LEFT JOIN clients c ON c.id=ct.client_id WHERE ${scopeSql('ct.client_id')} ${cid ? 'AND ct.client_id=?' : ''} ORDER BY ct.name COLLATE NOCASE`, ...(cid ? [Number(cid)] : [])).map(pubContact);
+              LEFT JOIN clients c ON c.id=ct.client_id WHERE ${clientSeenSql('ct.client_id')} ${cid ? 'AND ct.client_id=?' : ''} ORDER BY ct.name COLLATE NOCASE`, ...(cid ? [Number(cid)] : [])).map(pubContact);
 });
 route('POST', '/api/contacts', (ctx) => {
   const u = need(ctx, 'tech');
   const v = cleanContact(ctx.body);
   const clientId = Number(ctx.body.client_id);
-  if (!get('SELECT id FROM clients WHERE id=?', clientId)) throw new HttpError(400, 'Pick a client');
+  if (!get('SELECT id FROM clients WHERE id=?', clientId) || !inScope(clientId)) throw new HttpError(400, 'Pick a client');
   const r = run('INSERT INTO contacts(client_id, name, email, phone, title, notes, created_at) VALUES(?,?,?,?,?,?,?)', clientId, v.name, v.email, v.phone, v.title, v.notes, Date.now());
   audit(u.username, 'contact.create', v.name);
   return pubContact(get('SELECT * FROM contacts WHERE id=?', r.lastInsertRowid));
@@ -1649,7 +1677,7 @@ route('POST', '/api/contacts', (ctx) => {
 route('PUT', '/api/contacts/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT * FROM contacts WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Contact not found');
+  if (!c || !inScope(c.client_id)) throw new HttpError(404, 'Contact not found');   // changing contacts: whole customers only
   const v = cleanContact({ ...c, ...ctx.body });
   run('UPDATE contacts SET name=?, email=?, phone=?, title=?, notes=? WHERE id=?', v.name, v.email, v.phone, v.title, v.notes, c.id);
   audit(u.username, 'contact.update', v.name);
@@ -1658,7 +1686,7 @@ route('PUT', '/api/contacts/:id', (ctx) => {
 route('DELETE', '/api/contacts/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const c = get('SELECT * FROM contacts WHERE id=?', Number(ctx.params.id));
-  if (!c) throw new HttpError(404, 'Contact not found');
+  if (!c || !inScope(c.client_id)) throw new HttpError(404, 'Contact not found');
   run('UPDATE agents SET contact_id=NULL WHERE contact_id=?', c.id);
   run('DELETE FROM contacts WHERE id=?', c.id);
   audit(u.username, 'contact.delete', c.name);
@@ -1686,11 +1714,12 @@ route('POST', '/api/agents/:id/screenshot', async (ctx) => {
   const job = await runTask(u, a, 'screenshot.take', { url: `/api/screenshot-upload/${s.id}?token=${s.token}` }, { wait: false, allowInternal: true });
   return { id: s.id, job };
 });
+const shotSeen = (s) => deviceInScope(s.agent_id, get('SELECT client_id FROM agents WHERE id=?', s.agent_id)?.client_id ?? null);
 route('GET', '/api/agents/:id/screenshots', (ctx) => { need(ctx, 'tech'); return listShots(loadAgent(ctx.params.id).id); });
 route('GET', '/api/screenshots/:id/image', (ctx) => {
   need(ctx, 'tech');
   const s = get("SELECT * FROM screenshots WHERE id=? AND status='ready'", String(ctx.params.id));
-  if (!s || !fs.existsSync(shotFile(s))) throw new HttpError(404, 'Screenshot not found');
+  if (!s || !shotSeen(s) || !fs.existsSync(shotFile(s))) throw new HttpError(404, 'Screenshot not found');
   ctx.res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400',
     ...(ctx.query.get('download') ? { 'Content-Disposition': `attachment; filename="screenshot-${new Date(s.created_at).toISOString().slice(0, 19).replace(/[T:]/g, '-')}.jpg"` } : {}) });
   ctx.res.end(fs.readFileSync(shotFile(s)));
@@ -1698,7 +1727,7 @@ route('GET', '/api/screenshots/:id/image', (ctx) => {
 route('DELETE', '/api/screenshots/:id', (ctx) => {
   const u = need(ctx, 'tech');
   const s = get('SELECT * FROM screenshots WHERE id=?', String(ctx.params.id));
-  if (!s) throw new HttpError(404, 'Screenshot not found');
+  if (!s || !shotSeen(s)) throw new HttpError(404, 'Screenshot not found');
   deleteShot(s);
   audit(u.username, 'screenshot.delete', s.agent_id);
   return { ok: true };
@@ -1849,7 +1878,7 @@ route('GET', '/api/reports/executive', (ctx) => {
 
 function mobileDevice(ctx) {
   const m = /^Bearer ([a-f0-9]{64})$/.exec(String(ctx.req.headers.authorization || ''));
-  const d = m && get(`SELECT d.token_hash, u.id, u.username, u.role FROM mobile_devices d JOIN users u ON u.id=d.user_id
+  const d = m && get(`SELECT d.token_hash, u.id, u.username, u.role, u.scope, u.devices FROM mobile_devices d JOIN users u ON u.id=d.user_id
                       WHERE d.token_hash=?`, sha256(m[1]));
   if (!d) throw new HttpError(401, 'This phone is no longer registered. Open the app and sign in again.');
   run('UPDATE mobile_devices SET last_seen=? WHERE token_hash=?', Date.now(), d.token_hash);
@@ -1878,21 +1907,22 @@ route('DELETE', '/api/mobile/register', (ctx) => {
 });
 
 route('GET', '/api/mobile/notifications', (ctx) => {
-  mobileDevice(ctx);
+  const mu = mobileDevice(ctx);
+  const sc = agentScopeSql('a', mu);
   const alertsAfter = clampInt(ctx.query.get('alerts_after'), 0, Number.MAX_SAFE_INTEGER, 0);
   const chatAfter = clampInt(ctx.query.get('chat_after'), 0, Number.MAX_SAFE_INTEGER, 0);
   const alerts = all(`SELECT al.id, al.agent_id, a.hostname, al.severity, al.type, al.message, al.created_at
                       FROM alerts al JOIN agents a ON a.id=al.agent_id
-                      WHERE al.id>? AND al.status='open' ORDER BY al.id LIMIT 20`, alertsAfter);
+                      WHERE al.id>? AND al.status='open' AND ${sc} ORDER BY al.id LIMIT 20`, alertsAfter);
   const chat = all(`SELECT m.id, m.agent_id, a.hostname, m.author, m.body, m.created_at
                     FROM chat_messages m JOIN agents a ON a.id=m.agent_id
-                    WHERE m.id>? AND m.direction='user' AND m.read_at IS NULL ORDER BY m.id LIMIT 20`, chatAfter);
+                    WHERE m.id>? AND m.direction='user' AND m.read_at IS NULL AND ${sc} ORDER BY m.id LIMIT 20`, chatAfter);
   return {
     alerts, chat,
     alerts_after: Math.max(alertsAfter, ...alerts.map((x) => x.id)),
     chat_after: Math.max(chatAfter, ...chat.map((x) => x.id)),
-    open_alerts: get("SELECT COUNT(*) AS n FROM alerts WHERE status='open'").n,
-    unread_chat: get("SELECT COUNT(*) AS n FROM chat_messages WHERE direction='user' AND read_at IS NULL").n,
+    open_alerts: get(`SELECT COUNT(*) AS n FROM alerts al JOIN agents a ON a.id=al.agent_id WHERE al.status='open' AND ${sc}`).n,
+    unread_chat: get(`SELECT COUNT(*) AS n FROM chat_messages m JOIN agents a ON a.id=m.agent_id WHERE m.direction='user' AND m.read_at IS NULL AND ${sc}`).n,
   };
 });
 

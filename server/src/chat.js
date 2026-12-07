@@ -3,6 +3,7 @@
 // That token only grants access to this device's conversation.
 import { all, get, run } from './db.js';
 import { HttpError, randHex } from './util.js';
+import { agentScopeSql } from './security.js';
 
 const MAX_LEN = 4000;
 const deviceWaiters = new Map(); // agentId -> Set<fn>
@@ -54,14 +55,14 @@ export async function techRead(agentId, after, waitSec, res) {
 export function unreadSummary() {
   return all(`SELECT m.agent_id, a.hostname, COUNT(*) AS unread, MAX(m.created_at) AS last_at,
               (SELECT body FROM chat_messages x WHERE x.agent_id=m.agent_id ORDER BY id DESC LIMIT 1) AS last_body
-              FROM chat_messages m JOIN agents a ON a.id=m.agent_id WHERE m.direction='user' AND m.read_at IS NULL GROUP BY m.agent_id ORDER BY last_at DESC`);
+              FROM chat_messages m JOIN agents a ON a.id=m.agent_id WHERE m.direction='user' AND m.read_at IS NULL AND ${agentScopeSql('a')} GROUP BY m.agent_id ORDER BY last_at DESC`);
 }
 export function conversations() {
   return all(`SELECT m.agent_id, a.hostname, a.logged_user, MAX(m.created_at) AS last_at, COUNT(*) AS total,
               SUM(CASE WHEN m.direction='user' AND m.read_at IS NULL THEN 1 ELSE 0 END) AS unread,
               (SELECT body FROM chat_messages x WHERE x.agent_id=m.agent_id ORDER BY id DESC LIMIT 1) AS last_body,
               (SELECT direction FROM chat_messages x WHERE x.agent_id=m.agent_id ORDER BY id DESC LIMIT 1) AS last_dir
-              FROM chat_messages m JOIN agents a ON a.id=m.agent_id GROUP BY m.agent_id ORDER BY last_at DESC LIMIT 200`);
+              FROM chat_messages m JOIN agents a ON a.id=m.agent_id WHERE ${agentScopeSql('a')} GROUP BY m.agent_id ORDER BY last_at DESC LIMIT 200`);
 }
 
 // ---------- device (tray icon) side ----------

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { match, readBody, sendJson } from './router.js';
 import { HttpError } from './util.js';
-import { runAs, inScope } from './security.js';
+import { runAs, deviceInScope, userAccess, limitedBlocked } from './security.js';
 import { get } from './db.js';
 import './db.js';
 import './agent-routes.js';
@@ -78,9 +78,16 @@ const server = http.createServer(async (req, res) => {
     if (ctx.user?.needs_2fa_setup && !['/api/me', '/api/me/2fa/setup', '/api/me/2fa/enable', '/api/logout'].includes(pathname)) {
       throw new HttpError(403, 'Set up two-factor sign-in first (required on this server)');
     }
-    // customer scope, centrally for every per-device route: another customer's device simply doesn't exist
-    const dev = /^\/api\/agents\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\/|$)/i.exec(pathname);
-    if (dev && ctx.user && !inScope(get('SELECT client_id FROM agents WHERE id=?', dev[1])?.client_id ?? null, ctx.user)) throw new HttpError(404, 'Device not found');
+    // customer / device scope, centrally for every per-device route: a device the user may not see simply doesn't exist.
+    // Uses the router's decoded :id, so an encoded path (%61bc…) can't slip past it.
+    if (ctx.user && m.pattern.startsWith('/api/agents/:id') && userAccess(ctx.user)) {
+      const id = String(m.params.id || '');
+      if (!deviceInScope(id, get('SELECT client_id FROM agents WHERE id=?', id)?.client_id ?? null, ctx.user)) throw new HttpError(404, 'Device not found');
+    }
+    // fleet-wide features that can't be narrowed to some customers / devices: not for users limited to those
+    if (ctx.user && userAccess(ctx.user) && limitedBlocked(m.method, m.pattern)) {
+      throw new HttpError(403, 'Not available to users limited to some clients or devices');
+    }
     const result = await runAs(ctx.user, () => m.handler(ctx));
     if (res.headersSent || res.destroyed) return;
     sendJson(res, 200, result ?? { ok: true });

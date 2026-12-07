@@ -238,6 +238,7 @@ addColumn('users', 'disabled', 'INTEGER DEFAULT 0');
 addColumn('users', 'totp_secret', 'TEXT');        // base32; 2FA is on when totp_on=1
 addColumn('users', 'totp_on', 'INTEGER DEFAULT 0');
 addColumn('users', 'scope', 'TEXT');              // JSON [client ids] the user may see (null/[] = all clients)
+addColumn('users', 'devices', 'TEXT');            // JSON [agent ids] the user may also see, one by one (with scope: the union; both empty = all)
 addColumn('users', 'perms', 'TEXT');              // JSON {remote, files, terminal, scripts, policies}: false = denied (missing = allowed by role)
 addColumn('users', 'sso_subject', 'TEXT');        // OpenID Connect "sub" once linked
 addColumn('scripts', 'params', 'TEXT');           // JSON [{name, label, default, secret}]
