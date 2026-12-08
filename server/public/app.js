@@ -373,8 +373,28 @@ async function startApp() {
   renderShell(); router();
 }
 
+// "You've been signed out", then the sign-in page after 5 seconds (or straight away with the button).
+function renderSignedOut() {
+  clearTimers(); closeModal(); clearInterval(bellTimer);
+  history.replaceState(null, '', '#/');
+  document.title = 'Signed out · HostPilot RMM';
+  let left = 5;
+  $('#root').innerHTML = `<div class="login-wrap"><div class="card login" style="text-align:center">
+    <div class="brand" style="justify-content:center"><img src="/favicon.svg" alt="">HostPilot RMM</div>
+    <h2 style="margin:8px 0 4px">You've been signed out</h2>
+    <p class="muted" style="margin:0 0 16px">Returning to the sign-in page in <span id="so-left"><b>${left}</b> seconds</span>…</p>
+    <button type="button" class="btn primary" style="width:100%;justify-content:center" id="so-now">Sign in again</button></div></div>`;
+  const t = setInterval(() => {
+    if (!$('#so-left')) return clearInterval(t); // something else redrew the page
+    left -= 1; $('#so-left').innerHTML = `<b>${left}</b> second${left === 1 ? '' : 's'}`;
+    if (left <= 0) { clearInterval(t); renderLogin(); }
+  }, 1000);
+  $('#so-now').addEventListener('click', () => { clearInterval(t); renderLogin(); });
+}
+
 function renderLogin() {
   clearTimers();
+  document.title = 'Sign in · HostPilot RMM';
   const ssoErr = /sso_error=([^&]+)/.exec(location.hash)?.[1];
   $('#root').innerHTML = `<div class="login-wrap"><form class="card login" id="login-form">
     <div class="brand"><img src="/favicon.svg" alt="">HostPilot RMM</div>
@@ -3750,7 +3770,7 @@ const ACTIONS = {
   'toggle-menu': () => $('#sidebar').classList.toggle('open'),
   logout: async () => {
     try { window.HostPilotApp?.signedOut(); } catch { /* older app */ }
-    await api('POST', '/api/logout'); state.user = null; renderLogin();
+    await api('POST', '/api/logout'); state.user = null; renderSignedOut();
   },
   'app-settings': () => { try { window.HostPilotApp?.openSettings(); } catch { /* older app */ } },
   copy: (el) => copyText(el.dataset.text),
