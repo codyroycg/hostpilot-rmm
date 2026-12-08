@@ -72,6 +72,27 @@ final class Notif {
         c.getSystemService(NotificationManager.class).notify(nextMessageId++, n);
     }
 
+    /** "File received": tapping opens it (Android 10+, where it's in Downloads), otherwise the app. */
+    static void fileSaved(Context c, String name, Uri uri, String mime) {
+        if (!enabled(c)) return;
+        ensureChannels(c);
+        PendingIntent tap = openApp(c);
+        if (uri != null) {
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            tap = PendingIntent.getActivity(c, 6 + (nextMessageId % 1000), Intent.createChooser(view, name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        }
+        Notification n = new Notification.Builder(c, CH_ALERTS)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("File received from IT")
+                .setContentText(name + (uri != null ? " · saved in Downloads" : ""))
+                .setAutoCancel(true)
+                .setContentIntent(tap)
+                .build();
+        c.getSystemService(NotificationManager.class).notify(nextMessageId++, n);
+    }
+
     static void ringing(Context c, int seconds) {
         ensureChannels(c);
         PendingIntent stop = PendingIntent.getBroadcast(c, 1, new Intent(c, ActionReceiver.class).setAction(ActionReceiver.STOP_RING),

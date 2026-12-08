@@ -36,6 +36,10 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
 - **Remote control (Windows)**: view and control the screen in a browser tab, with no app to install on either side. It follows UAC prompts and the login screen, sends only changed regions, and has quality presets, special-key combos (Win, Alt+Tab, Ctrl+Shift+Esc…) and "type text" for pasting passwords.
 - **Linux terminal**: a full interactive root shell in the browser (xterm.js), so `top`, `vim`, `htop` and tab completion work. It needs only bash, curl, and util-linux `script` on the server.
 - **File browser**: browse drives and folders, then upload (drag & drop), download (folders come as .zip / .tar.gz), rename, delete, or create folders.
+- **Send a file to many devices**: select devices on the Devices page → **More actions… → Send a file…**, or use **📁 Send file** on a device page. The file is uploaded once and every device gets its own job, which you can follow on the batch page in Job history.
+  - **Default folders:** Windows saves to `C:\Users\Public\Downloads`; Linux, macOS, pfSense and NAS devices save to `/tmp`. Change either folder in the dialog, and the console remembers your choice. The folder can be created if it doesn't exist. A file with the same name is replaced.
+  - **Android phones** save it in the phone's **Download** folder and show a "File received from IT" notification (needs agent app 1.261208.1217 or later).
+  - **Offline devices** get the file when they come back, as long as that is within 24 hours. The staged file is also lost if the server restarts.
 - **OS patching**: scan for updates with Windows Update or apt/dnf/yum/zypper, then install all or selected updates with optional automatic reboot. Devices are scanned automatically every 24 h.
 - **Patch manager**: has a **Dashboard**, **Devices**, **Approvals** and **Policies**.
   - **Dashboard**: compliance score, devices patching now, no patch inventory, reboot needed, WSUS in use, no policy, and updates awaiting approval.
@@ -277,6 +281,7 @@ Firewalls and small Linux devices get one agent, `server/agents/posix-agent.sh`.
 - **Commands and scripts:** the **Run command** tab and the script library, with the `sh` shell only.
 - **Power:** **Reboot** and **Shut down**. pfSense uses its own `/etc/rc.reboot` and `/etc/rc.halt`.
 - **Agent:** self-update and uninstall from the console. `agent.sh --status` shows the connection state on the device.
+- **Files:** **Send a file** works (with `curl`, `fetch` or `wget`, whichever the device has).
 - **Not available on these devices:** the file browser, terminal, task manager, OS patching, firewall rules and the connection monitor.
 - **OpenWrt and HTTPS:** OpenWrt's `wget` supports HTTPS from OpenWrt 21.02 on. On older versions run `opkg update && opkg install curl ca-bundle` first.
 - **BusyBox wget without timeouts:** if the device's BusyBox `wget` was built without the timeout option, the agent works without it.

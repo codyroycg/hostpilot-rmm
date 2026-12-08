@@ -14,10 +14,11 @@ const TTL = 2 * 3600 * 1000;
 const transfers = new Map();
 
 /** direction: 'to-server' (device uploads, browser downloads) or 'to-device' */
-export function createTransfer({ agentId, userId, direction, name }) {
+/** ttl: how long it's kept (default 2 h; a file sent to many devices waits longer for the offline ones). */
+export function createTransfer({ agentId, userId, direction, name, ttl = TTL }) {
   const t = {
     id: randHex(16), token: randHex(24), agentId, userId, direction, name: name || 'download',
-    file: null, size: 0, ready: false, createdAt: Date.now(),
+    file: null, size: 0, ready: false, createdAt: Date.now(), expiresAt: Date.now() + ttl,
   };
   t.file = path.join(DIR, t.id);
   transfers.set(t.id, t);
@@ -62,5 +63,5 @@ export function removeTransfer(t) {
 }
 
 setInterval(() => {
-  for (const t of transfers.values()) if (Date.now() - t.createdAt > TTL) removeTransfer(t);
+  for (const t of transfers.values()) if (Date.now() > t.expiresAt) removeTransfer(t);
 }, 10 * 60 * 1000).unref();

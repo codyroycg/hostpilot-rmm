@@ -49,17 +49,17 @@ export function queueJobs({ agents, name, shell, body, displayBody = null, timeo
   const skipped = [];
   tx(() => {
     for (const a of agents) {
-      let sh = shell, bd = body, disp = displayBody, nm = name, sec = secrets;
+      let sh = shell, bd = body, disp = displayBody, nm = name, sec = secrets, tk = task;
       if (build) {
         const b = build(a);
         if (!b) { skipped.push(a.hostname || a.id); continue; }
-        sh = b.shell; bd = b.body; disp = b.displayBody ?? null; nm = b.name || name; sec = b.secrets ?? secrets;
+        sh = b.shell; bd = b.body; disp = b.displayBody ?? null; nm = b.name || name; sec = b.secrets ?? secrets; tk = b.task ?? task;
       }
       // "_"-prefixed shells are internal agent commands (uninstall, remote control)
       if (!sh.startsWith('_') && !shellSupported(sh, a.platform)) { skipped.push(a.hostname || a.id); continue; }
       const id = uuid();
       run(`INSERT INTO jobs(id, batch_id, agent_id, script_id, name, shell, body, display_body, timeout, status, created_by, created_at, task, retries, retry_of, secrets)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, batchId, a.id, scriptId, nm, sh, bd, disp, timeout, status, createdBy, t, task,
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, batchId, a.id, scriptId, nm, sh, bd, disp, timeout, status, createdBy, t, tk,
       Math.max(0, Math.min(5, Number(retries) || 0)), retryOf, sec?.length ? JSON.stringify(sec) : null);
       created.push({ id, agent_id: a.id });
     }

@@ -1291,6 +1291,49 @@ route('POST', '/api/agents/:id/files/upload', async (ctx) => {
   return { job, size: t.size };
 }, { raw: true });
 
+// ---------- send a file to one or many devices (Windows, Linux, macOS, pfSense / BusyBox, Android) ----------
+// 1) the browser uploads the file once (staged for 24 h, so offline devices get it when they come back);
+// 2) every chosen device gets a job that downloads it into the destination folder (Android: its Download folder).
+const SEND_TTL = 24 * 3600 * 1000;
+route('POST', '/api/files/stage', async (ctx) => {
+  const u = need(ctx, 'tech');
+  requirePerm(u, 'files');
+  const name = String(ctx.query.get('name') || '').replace(/[\\/]/g, '_').replace(/[\x00-\x1f]/g, '').trim().slice(0, 200);
+  if (!name || name === '.' || name === '..') throw new HttpError(400, 'File name is required');
+  const t = createTransfer({ agentId: null, userId: u.id, direction: 'to-device', name, ttl: SEND_TTL });
+  await receiveInto(t, ctx.req);
+  return { stage_id: t.id, name: t.name, size: t.size };
+}, { raw: true });
+
+const folderOk = (s) => !!s && !/[\x00-\x1f]/.test(s) && s.length <= 400;
+route('POST', '/api/files/send', (ctx) => {
+  const u = need(ctx, 'tech');
+  requirePerm(u, 'files');
+  const b = ctx.body;
+  const t = getTransfer(String(b.stage_id || ''));
+  if (!t || t.userId !== u.id || t.direction !== 'to-device' || !t.ready || t.agentId) throw new HttpError(404, 'The uploaded file has expired. Upload it again.');
+  const ids = (Array.isArray(b.agent_ids) ? b.agent_ids : []).map(String).slice(0, 5000);
+  const agents = ids.map((id) => get('SELECT id, hostname, platform, client_id FROM agents WHERE id=?', id)).filter((a) => a && deviceInScope(a));
+  if (!agents.length) throw new HttpError(400, 'Select at least one device');
+  const win = String(b.windows_folder || 'C:\\Users\\Public\\Downloads').trim().replace(/[\\/]+$/, '');
+  const nix = String(b.posix_folder || '/tmp').trim().replace(/\/+$/, '') || '/';
+  if (!folderOk(win) || !/^([a-zA-Z]:|\\\\)/.test(win)) throw new HttpError(400, 'Windows folder: enter a full path like C:\\Users\\Public\\Downloads');
+  if (!folderOk(nix) || !nix.startsWith('/')) throw new HttpError(400, 'Linux / macOS folder: enter a full path like /tmp');
+  const url = `/api/transfer/${t.id}?token=${t.token}`;
+  const r = queueJobs({
+    agents, name: `Send file ${t.name}`, task: 'files.put', timeout: 7200, createdBy: u.username,
+    build: (a) => {
+      if (a.platform === 'android') return { ...buildTask('android.save', 'android', { url, name: t.name }, { allowInternal: true }), task: 'android.save' };
+      const dest = a.platform === 'windows' ? `${win}\\${t.name}` : `${nix === '/' ? '' : nix}/${t.name}`;
+      const job = buildTask('files.put', a.platform, { path: dest, url, mkdir: b.create_folder !== false }, { allowInternal: true });
+      return job && { ...job, name: `Send file ${t.name} to ${a.platform === 'windows' ? win : nix}` };
+    },
+  });
+  t.expiresAt = Math.max(t.expiresAt, Date.now() + SEND_TTL);
+  audit(u.username, 'files.send', `${t.name} (${t.size} bytes) to ${r.created} device(s)`);
+  return { ...r, name: t.name, size: t.size };
+});
+
 // ---------- OS updates / patching ----------
 
 route('GET', '/api/agents/:id/updates', (ctx) => {

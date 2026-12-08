@@ -1612,7 +1612,7 @@ async function pageDevices(view) {
           <option value="tags">Edit tags / site…</option>
           <option value="scan">Scan for OS updates</option><option value="patch">Install all OS updates</option>
           <option value="patch-reboot">Install all OS updates + reboot if required</option><option value="software">Install software…</option>
-          <option value="agent-update">Update HostPilot agent now</option></select>
+          <option value="agent-update">Update HostPilot agent now</option>${allowed('files') ? '<option value="send-file">Send a file…</option>' : ''}</select>
           ${allowed('scripts') ? '<button class="btn primary" data-action="run-selected" id="run-sel" disabled>Run script on selected</button>' : ''}` : ''}
         <a class="btn" href="#/groups">Groups</a><a class="btn" href="#/devices-health">Health</a>
         <a class="btn" href="/api/export/devices" title="Every device you can see, with all inventory fields, as a spreadsheet (CSV)">Export CSV</a>
@@ -1705,6 +1705,7 @@ async function pageDevices(view) {
       if (r) { toast(`Updated ${r.updated} device(s)`); await load(); }
       return;
     }
+    if (op === 'send-file') return openSendFile(ids);
     if (op === 'agent-update') {
       if (!await confirmDialog(`Update the HostPilot agent on ${ids.length} device(s)? Each agent downloads the latest version and restarts (running jobs are abandoned).`, { okLabel: 'Update' })) return;
       const r = await api('POST', '/api/agents/update-agent', { agent_ids: ids });
@@ -1749,7 +1750,7 @@ async function pageDevice(view, id, tab = 'overview') {
       ${can('tech') ? `<button class="btn" data-action="shutdown" data-id="${a.id}" ${a.online ? '' : 'disabled'} title="${a.online ? 'Shut this device down now or after a warning' : 'The device is offline'}">⏼ Shut down</button>` : ''}
       ${can('tech') && !isAppliance(a) ? [['lock', '🔒 Lock', 'Lock the screen of whoever is signed in'], ['ring', '🔔 Ring', 'Play an alarm at full volume to find the computer'], ['message', '💬 Send message', 'Show a message to whoever is signed in']]
         .map(([k, l, t]) => `<button class="btn" data-action="device-cmd" data-cmd="${k}" data-id="${a.id}" ${a.online ? '' : 'disabled'} title="${a.online ? t : 'The device is offline'}">${l}</button>`).join('') : ''}
-      ${can('tech') ? `<button class="btn" data-action="run-on" data-ids="${a.id}">Run script</button><button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
+      ${can('tech') && allowed('files') ? `<button class="btn" data-action="send-file" data-ids="${a.id}" title="Upload a file from this computer into a folder on the device">📁 Send file</button>` : ''}${can('tech') ? `<button class="btn" data-action="run-on" data-ids="${a.id}">Run script</button><button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
   const el = $('#tab');
@@ -1773,7 +1774,7 @@ async function pageAndroid(view, a, tab) {
     <div class="page-head"><div>
       <h1>${statusDot(a)}${esc(a.hostname)} <span class="obj-id">${esc(a.id)}</span></h1>
       <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}</div></div>
-      <div class="row">${tech ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener" title="See and control the screen (needs Remote control turned on in the app on the phone)">Remote control</a>${cmd('unlock', '🔓 Unlock', 'Wake the screen and unlock it, typing the PIN if you give it')}${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
+      <div class="row">${tech ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener" title="See and control the screen (needs Remote control turned on in the app on the phone)">Remote control</a>${allowed('files') ? `<button class="btn" data-action="send-file" data-ids="${a.id}" title="Upload a file from this computer into the phone's Download folder">📁 Send file</button>` : ''}${cmd('unlock', '🔓 Unlock', 'Wake the screen and unlock it, typing the PIN if you give it')}${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
     ${a.online ? '' : `<div class="card small" style="margin-bottom:12px;border-color:var(--warn)">The device hasn't checked in for ${fmtAgo(a.last_seen).replace(/ ago$/, '')}. Commands wait and run when it's back online. If it stays offline while the phone is on, check that the HostPilot Agent app is allowed to use the battery without restrictions.</div>`}
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
@@ -2289,6 +2290,42 @@ function fsCrumbs(a, p) {
   const parts = p.split('/').filter(Boolean);
   parts.forEach((part, i) => out.push([part, `/${parts.slice(0, i + 1).join('/')}`]));
   return out;
+}
+
+// ---- send a file to one or many devices ----
+const SEND_PLATFORM = { windows: 'Windows', linux: 'Linux', macos: 'macOS', pfsense: 'pfSense', busybox: 'BusyBox / NAS', android: 'Android' };
+async function openSendFile(ids) {
+  const all = await api('GET', '/api/agents');
+  const list = all.filter((a) => ids.includes(a.id));
+  if (!list.length) return toast('No devices selected', 'bad');
+  const count = (fn) => list.filter(fn).length;
+  const nWin = count((a) => a.platform === 'windows'), nAnd = count((a) => a.platform === 'android'), nNix = list.length - nWin - nAnd;
+  const plat = Object.entries(list.reduce((m, a) => ({ ...m, [a.platform]: (m[a.platform] || 0) + 1 }), {}))
+    .map(([p, k]) => `${k} ${SEND_PLATFORM[p] || p}`).join(', ');
+  const saved = (() => { try { return JSON.parse(localStorage.getItem('hp.sendFolders') || '{}'); } catch { return {}; } })();
+  const offline = count((a) => !a.online);
+  const r = await formModal(list.length === 1 ? `Send a file to ${list[0].hostname}` : `Send a file to ${list.length} devices`, `
+    <p class="small muted">${esc(plat)}.${offline ? ` ${offline} offline: they get it when they come back (within 24 hours).` : ''}</p>
+    <div class="field"><label>File (up to 4 GB)</label><input type="file" name="file" required></div>
+    ${nWin ? `<div class="field"><label>Windows folder</label><input name="windows_folder" value="${esc(saved.windows || 'C:\\Users\\Public\\Downloads')}"></div>` : ''}
+    ${nNix ? `<div class="field"><label>Linux / macOS / pfSense / NAS folder</label><input name="posix_folder" value="${esc(saved.posix || '/tmp')}"></div>` : ''}
+    ${nAnd ? '<p class="small muted">Android phones save it in their Download folder and show a "File received" notification.</p>' : ''}
+    ${nWin || nNix ? '<label class="check"><input type="checkbox" name="create_folder" checked> Create the folder if it doesn\'t exist</label><p class="small muted">A file with the same name in that folder is replaced.</p>' : ''}
+    <div class="small" id="sf-progress"></div>`, {
+    okLabel: 'Send',
+    submit: async (d, form) => {
+      const file = form.elements.file.files[0];
+      if (!file) throw new Error('Pick a file');
+      localStorage.setItem('hp.sendFolders', JSON.stringify({ windows: d.windows_folder || saved.windows, posix: d.posix_folder || saved.posix }));
+      const prog = $('#sf-progress');
+      const st = await xhrUpload(`/api/files/stage?name=${encodeURIComponent(file.name)}`, file, (pct) => { prog.textContent = `Uploading to the server… ${pct}%`; });
+      prog.textContent = 'Sending to the devices…';
+      return api('POST', '/api/files/send', { stage_id: st.stage_id, agent_ids: list.map((a) => a.id), windows_folder: d.windows_folder, posix_folder: d.posix_folder, create_folder: d.create_folder !== false });
+    },
+  });
+  if (!r || r === true) return;
+  toast(`Sending ${r.name} to ${r.created} device(s)${r.skipped?.length ? `; not possible on ${r.skipped.join(', ')}` : ''}`, r.skipped?.length ? 'warn' : undefined);
+  if (r.created) location.hash = `#/jobs/batch/${r.batch_id}`;
 }
 
 function xhrUpload(url, file, onProgress) {
@@ -3719,6 +3756,7 @@ const ACTIONS = {
   copy: (el) => copyText(el.dataset.text),
   'run-selected': () => openRunModal([...state.selected]),
   'run-on': (el) => openRunModal(el.dataset.ids.split(',')),
+  'send-file': (el) => openSendFile(el.dataset.ids.split(',')),
   'run-script-pick': (el) => pickDevicesModal('Select devices', (ids) => {
     closeModal();
     api('POST', '/api/jobs', { agent_ids: ids, script_id: Number(el.dataset.id) }).then((r) => {

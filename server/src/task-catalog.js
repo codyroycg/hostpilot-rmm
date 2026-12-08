@@ -118,7 +118,8 @@ export const TASKS = {
   },
   'files.mkdir': { title: (a) => `New folder ${a.path}`, timeout: 60, wait: 45, args: (a) => ({ path: need(S(a.path), 'Path') }) },
   'files.get': { internal: true, title: (a) => `Download ${a.path}`, timeout: 7200, args: (a) => ({ path: S(a.path), url: S(a.url) }) },
-  'files.put': { internal: true, title: (a) => `Upload to ${a.path}`, timeout: 7200, args: (a) => ({ path: S(a.path), url: S(a.url) }) },
+  // mkdir: create the destination folder when missing (sending one file to many devices)
+  'files.put': { internal: true, title: (a) => `Upload to ${a.path}`, timeout: 7200, args: (a) => ({ path: S(a.path), url: S(a.url), mkdir: flag(a.mkdir) }) },
 
   'updates.scan': { title: () => 'Scan for OS updates', timeout: 3600, wait: 0, args: () => ({}) },
   // roll back an installed Windows update (wusa); only works for updates Windows allows to be removed
@@ -268,7 +269,7 @@ export const TASKS = {
 };
 
 // Android has no shell: its tasks are commands the agent app runs itself (job shell "_android", body JSON).
-const ANDROID_ONLY = new Set(['android.ring', 'android.lock', 'android.message', 'android.locate', 'android.unlock']);
+const ANDROID_ONLY = new Set(['android.ring', 'android.lock', 'android.message', 'android.locate', 'android.unlock', 'android.save']);
 Object.assign(TASKS, {
   'android.ring': {
     title: (a) => `Ring for ${a.seconds} s`, timeout: 60,
@@ -284,6 +285,8 @@ Object.assign(TASKS, {
     args: (a) => ({ title: noCtl(a.title, 100, 'Title'), text: need(S(a.text, 1000).replace(/\r/g, '').trim(), 'Message') }),
   },
   'android.locate': { title: () => 'Locate', timeout: 150, args: () => ({}) },
+  // a file sent from the console: the app downloads it into the phone's Download folder
+  'android.save': { internal: true, title: (a) => `Send file ${a.name}`, timeout: 7200, args: (a) => ({ url: S(a.url, 300), name: need(noCtl(a.name, 200, 'File name'), 'File name') }) },
   // wake the screen and dismiss the lock screen; with a PIN/password, also type it (never stored: masked in history)
   'android.unlock': {
     title: (a) => (a.pin ? 'Unlock with PIN' : 'Wake and unlock'), timeout: 90, secret: ['pin'],

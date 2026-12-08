@@ -3,6 +3,8 @@ package com.hostpilot.agent;
 import android.Manifest;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.location.Location;
 import android.location.LocationListener;
@@ -14,14 +16,24 @@ import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import android.webkit.MimeTypeMap;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -61,6 +73,7 @@ final class Commands {
             case "lock": return lock(c, a.optString("message", ""));
             case "message": return message(c, a.optString("title", "Message from IT"), a.optString("text", ""));
             case "locate": return locate(c);
+            case "save": return save(c, a.optString("url", ""), a.optString("name", ""));
             case "unlock": {
                 RemoteService svc = RemoteService.instance;
                 if (svc == null) {
@@ -73,6 +86,75 @@ final class Commands {
     }
 
     private static int clamp(int v, int lo, int hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    // ---------- save a file sent from the console ----------
+
+    /** Downloads a staged transfer from the server into Downloads (Android 10+) or the app's own Download folder. */
+    private static Result save(Context c, String url, String name) {
+        if (!url.startsWith("/api/transfer/")) return Result.fail("Bad download address");
+        String safe = name.replaceAll("[\\\\/:*?\"<>|\\x00-\\x1f]", "_").trim();
+        if (safe.isEmpty() || safe.startsWith(".")) safe = "file" + safe;
+        if (safe.length() > 150) safe = safe.substring(0, 150);
+        int dot = safe.lastIndexOf('.');
+        String mime = dot > 0 ? MimeTypeMap.getSingleton().getMimeTypeFromExtension(safe.substring(dot + 1).toLowerCase(Locale.US)) : null;
+        if (mime == null) mime = "application/octet-stream";
+        HttpURLConnection h = null;
+        Uri saved = null;
+        File file = null;
+        try {
+            h = (HttpURLConnection) new URL(Prefs.server(c) + url).openConnection();
+            h.setConnectTimeout(15000);
+            h.setReadTimeout(120000);
+            h.setRequestProperty("User-Agent", "HostPilotAgent-Android/" + BuildConfig.VERSION_NAME);
+            int code = h.getResponseCode();
+            if (code != 200) return Result.fail("The server refused the download (HTTP " + code + "). The file may have expired: send it again.");
+            long n;
+            try (InputStream in = h.getInputStream()) {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentResolver cr = c.getContentResolver();
+                    ContentValues v = new ContentValues();
+                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, safe);
+                    v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                    v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    saved = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                    if (saved == null) return Result.fail("Android wouldn't create the file in Downloads.");
+                    try (OutputStream out = cr.openOutputStream(saved)) {
+                        if (out == null) throw new IOException("can't write to Downloads");
+                        n = copy(in, out);
+                    }
+                    v.clear();
+                    v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    cr.update(saved, v, null, null);
+                } else {
+                    File dir = c.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir == null) return Result.fail("The device's storage isn't available.");
+                    dir.mkdirs();
+                    file = new File(dir, safe);
+                    try (OutputStream out = new FileOutputStream(file)) { n = copy(in, out); }
+                }
+            }
+            Notif.fileSaved(c, safe, saved, mime);
+            return Result.ok("Saved " + safe + " (" + n + " bytes) to " + (saved != null ? "the Download folder" : file.getAbsolutePath()) + " on the device.");
+        } catch (IOException | RuntimeException e) {
+            if (saved != null) try { c.getContentResolver().delete(saved, null, null); } catch (RuntimeException ignored) { }
+            if (file != null) //noinspection ResultOfMethodCallIgnored
+                file.delete();
+            return Result.fail("Download failed: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        } finally {
+            if (h != null) h.disconnect();
+        }
+    }
+
+    private static long copy(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[64 * 1024];
+        long total = 0;
+        for (int r; (r = in.read(buf)) > 0; ) {
+            out.write(buf, 0, r);
+            total += r;
+        }
+        return total;
+    }
 
     // ---------- message ----------
 
