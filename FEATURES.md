@@ -58,7 +58,7 @@ This file checks HostPilot against a typical RMM evaluation checklist (December 
 | ✅ | **Unattended access for approved devices and technicians** | Windows and Android remote control. 🆕 Who may use it: per-user permission plus a fleet-wide switch. |
 | ✅ | **Remote shell without taking over the screen** | Background PowerShell, Command Prompt and Linux terminal (as SYSTEM/root). |
 | ✅ 🆕 | **File transfer with its own permission** | File browser, upload and download. 🆕 Separate **file transfer** permission and fleet-wide switch. |
-| ✅ 🆕 | **Send a file to many devices** | Upload once, one job per device: Windows, Linux, macOS, pfSense / NAS appliances and Android phones (saved to Download). Offline devices get it within 24 hours. |
+| ✅ 🆕 | **Send a file during remote control** | **Send file…** in the remote control toolbar, or drop a file on the remote screen. Windows saves to the Public Desktop (folder can be changed); Android phones save to Download. |
 | ✅ | **Background diagnostics** | Task manager, services, registry, event-log monitors, connections, hardware, software, scripts, all without interrupting the user. |
 | ◐ | **Remote restart, with reconnection** | Reboot now or after a warning. ✗ The viewer doesn't reconnect by itself: open Remote control again once the device is back online. |
 | ◐ | **Multi-monitor, clipboard and file-transfer restrictions** | The viewer shows the whole desktop; file transfer can be restricted (🆕 permission and switch). ✗ No monitor picker, no per-session clipboard restriction. |

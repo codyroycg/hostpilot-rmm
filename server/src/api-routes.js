@@ -1291,9 +1291,9 @@ route('POST', '/api/agents/:id/files/upload', async (ctx) => {
   return { job, size: t.size };
 }, { raw: true });
 
-// ---------- send a file to one or many devices (Windows, Linux, macOS, pfSense / BusyBox, Android) ----------
-// 1) the browser uploads the file once (staged for 24 h, so offline devices get it when they come back);
-// 2) every chosen device gets a job that downloads it into the destination folder (Android: its Download folder).
+// ---------- send a file to a device (the remote control page's "Send file…"; Windows, Linux, macOS, Android) ----------
+// 1) the browser uploads the file (staged for 24 h);
+// 2) the device gets a job that downloads it into the destination folder (Android: its Download folder).
 const SEND_TTL = 24 * 3600 * 1000;
 route('POST', '/api/files/stage', async (ctx) => {
   const u = need(ctx, 'tech');
