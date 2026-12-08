@@ -1,4 +1,5 @@
 // HostPilot RMM remote-control viewer
+import { attachSendFile } from './sendfile.js';
 const $ = (s) => document.querySelector(s);
 const agentId = decodeURIComponent(location.hash.slice(1));
 const canvas = $('#r-canvas');
@@ -9,7 +10,8 @@ let connected = false;
 let fit = true;
 let drawChain = Promise.resolve();
 let bytes = 0, frames = 0;
-let platform = '', canSendFiles = false;
+let sendFile = null; // the "Send file…" button (sendfile.js), once the device's platform is known
+const showFileButton = () => { if (sendFile) sendFile.refresh(); };
 const pressed = new Set();
 
 // KeyboardEvent.code -> Windows virtual-key code
@@ -42,7 +44,7 @@ function setStatus(text, cls = 'info', overlayText = null) {
   b.className = `badge ${cls}`;
   overlay.textContent = overlayText || '';
   overlay.classList.toggle('hidden', !overlayText);
-  if (typeof showFileButton === 'function') showFileButton();
+  showFileButton();
 }
 
 const send = (msg) => { if (ws && ws.readyState === 1 && connected) ws.send(msg); };
@@ -52,9 +54,8 @@ async function start() {
   try {
     const a = await fetch(`/api/agents/${encodeURIComponent(agentId)}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status === 401 ? 'Please sign in to HostPilot first.' : 'Device not found.'))));
     $('#r-host').textContent = a.hostname;
-    platform = a.platform;
     if (a.platform === 'android') phoneMode();
-    fetch('/api/me').then((r) => r.json()).then((me) => { canSendFiles = me.role !== 'viewer' && me.can?.files !== false; showFileButton(); }).catch(() => {});
+    sendFile = attachSendFile({ agentId, platform: a.platform, mount: $('#r-file-slot'), isConnected: () => connected, dropOnWindow: true, onClose: () => canvas.focus() });
     document.title = `${a.hostname} · Remote control`;
     if (!a.online) setStatus('offline', 'warn', 'This device appears to be offline. Trying anyway…');
     const r = await fetch(`/api/agents/${encodeURIComponent(agentId)}/remote`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -398,102 +399,5 @@ $('#r-type-send').addEventListener('click', () => {
   canvas.focus();
 });
 window.addEventListener('beforeunload', () => { releaseAll(); if (ws) ws.close(); });
-
-// ---------- send a file to the device (only while connected; needs the file transfer permission) ----------
-// The file is uploaded to the server once, then the device downloads it into the folder (Android: its Download folder).
-const filePanel = $('#r-file-panel'), fileStatus = $('#r-file-status');
-let sending = false;
-const folderKey = () => `hp-remote-folder-${platform === 'windows' ? 'windows' : 'posix'}`;
-const defaultFolder = () => (platform === 'windows' ? 'C:\\Users\\Public\\Desktop' : '/tmp');
-function showFileButton() {
-  const on = connected && canSendFiles;
-  $('#r-file').classList.toggle('hidden', !on);
-  if (!on && !sending) filePanel.classList.add('hidden');
-}
-function openFilePanel(file) {
-  if (!connected || !canSendFiles) return;
-  const phone = platform === 'android';
-  $('#r-file-folder-wrap').classList.toggle('hidden', phone);
-  $('#r-file-phone').classList.toggle('hidden', !phone);
-  let saved = '';
-  try { saved = localStorage.getItem(folderKey()) || ''; } catch { /* storage unavailable */ }
-  if (!$('#r-file-folder').value) $('#r-file-folder').value = saved || defaultFolder();
-  if (file) { const dt = new DataTransfer(); dt.items.add(file); $('#r-file-input').files = dt.files; }
-  if (!sending) fileStatus.textContent = '';
-  filePanel.classList.remove('hidden');
-}
-const setFileStatus = (text, cls = '') => { fileStatus.textContent = text; fileStatus.className = `small ${cls}`; };
-function upload(file) {
-  return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest();
-    x.open('POST', `/api/files/stage?name=${encodeURIComponent(file.name)}`);
-    x.setRequestHeader('X-HostPilot', '1');
-    x.setRequestHeader('Content-Type', 'application/octet-stream');
-    x.upload.onprogress = (e) => { if (e.lengthComputable) setFileStatus(`Uploading ${file.name}… ${Math.round((e.loaded * 100) / e.total)}%`); };
-    x.onload = () => {
-      let d = {};
-      try { d = JSON.parse(x.responseText); } catch { /* not json */ }
-      if (x.status < 300) resolve(d); else reject(new Error(d.error || x.statusText));
-    };
-    x.onerror = () => reject(new Error('Upload failed'));
-    x.send(file);
-  });
-}
-async function postJson(url, body) {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || `Request failed (${r.status})`);
-  return d;
-}
-async function sendFile() {
-  const file = $('#r-file-input').files[0];
-  if (!file) { setFileStatus('Pick a file first.', 'error-text'); return; }
-  if (sending) return;
-  const folder = $('#r-file-folder').value.trim() || defaultFolder();
-  sending = true; $('#r-file-send').disabled = true;
-  try {
-    const st = await upload(file);
-    setFileStatus(`Sending ${file.name} to the device…`);
-    const body = { stage_id: st.stage_id, agent_ids: [agentId], create_folder: true };
-    if (platform === 'windows') body.windows_folder = folder; else body.posix_folder = folder;
-    const r = await postJson('/api/files/send', body);
-    if (!r.created) throw new Error(r.skipped?.length ? 'This device can\'t receive files.' : 'The file could not be sent.');
-    if (platform !== 'android') { try { localStorage.setItem(folderKey(), folder); } catch { /* storage unavailable */ } }
-    // follow the device's download job until it finishes
-    const where = platform === 'android' ? 'the phone\'s Download folder' : folder;
-    for (let i = 0; i < 2400; i++) {
-      await new Promise((res) => setTimeout(res, 1500));
-      const [j] = await fetch(`/api/jobs?batch=${encodeURIComponent(r.batch_id)}`).then((x) => x.json()).catch(() => []);
-      if (!j) continue;
-      if (j.status === 'queued') setFileStatus(`Waiting for the device to pick up ${file.name}…`);
-      else if (j.status === 'running') setFileStatus(`The device is downloading ${file.name}…`);
-      else if (j.status === 'success') { setFileStatus(`✓ ${file.name} saved in ${where}.`, 'ok-text'); $('#r-file-input').value = ''; return; }
-      else {
-        const d = await fetch(`/api/jobs/${j.id}`).then((x) => x.json()).catch(() => ({}));
-        const why = String(d.stderr || d.stdout || '').trim().split('\n').pop();
-        throw new Error(`The device couldn't save the file${why ? `: ${why}` : ` (${j.status})`}.`);
-      }
-    }
-  } catch (e) {
-    setFileStatus(e.message, 'error-text');
-  } finally {
-    sending = false; $('#r-file-send').disabled = false;
-  }
-}
-$('#r-file').addEventListener('click', () => openFilePanel());
-$('#r-file-cancel').addEventListener('click', () => { filePanel.classList.add('hidden'); canvas.focus(); });
-$('#r-file-send').addEventListener('click', sendFile);
-// drag a file from this computer onto the remote screen
-let dragDepth = 0;
-const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
-window.addEventListener('dragenter', (e) => { if (!hasFiles(e) || !connected || !canSendFiles) return; e.preventDefault(); dragDepth++; $('#r-drop').classList.remove('hidden'); });
-window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
-window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('#r-drop').classList.add('hidden'); } });
-window.addEventListener('drop', (e) => {
-  if (!hasFiles(e)) return;
-  e.preventDefault(); dragDepth = 0; $('#r-drop').classList.add('hidden');
-  const f = e.dataTransfer.files[0];
-  if (f && !sending) { openFilePanel(f); sendFile(); }
-});
 
 start();

@@ -1,4 +1,5 @@
 // HostPilot RMM web console (no build step, no dependencies)
+import { attachSendFile } from './sendfile.js';
 
 // ---------------- helpers ----------------
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -2118,12 +2119,15 @@ async function devTerminal(el, a) {
         <select name="shell" style="width:auto">${shells.map((s) => `<option>${s}</option>`).join('')}</select>
         <label class="row small" style="margin:0">Timeout (s) <input name="timeout" type="number" value="300" min="5" max="86400" style="width:100px"></label>
         <span class="grow"></span><span class="small muted">Ctrl+Enter to run · runs as ${a.platform === 'windows' ? 'SYSTEM' : 'root'}</span>
+        ${isAppliance(a) ? '<span id="term-file-slot" style="display:contents"></span>' : ''}
         <button class="btn primary">Run</button>
       </div>
       <textarea name="body" class="code" style="min-height:110px" placeholder="${a.platform === 'windows' ? 'Get-Service | Where-Object Status -eq Stopped' : 'systemctl status nginx'}" spellcheck="false"></textarea>
     </form>
     ${a.online ? '' : `<div class="small" style="color:var(--warn);margin-top:8px">Device is offline. Commands will be queued and run when it reconnects (up to 7 days).</div>`}
   </div><div id="term-out"></div>`;
+  // appliances have no live terminal, so "Send file…" lives here
+  if (isAppliance(a)) attachSendFile({ agentId: a.id, platform: a.platform, mount: $('#term-file-slot'), panelHost: el, buttonClass: 'btn', allowed: allowed('files') });
   const out = $('#term-out');
   const draw = async () => {
     const jobs = await Promise.all(hist.map((jid) => api('GET', `/api/jobs/${jid}`).catch(() => null)));

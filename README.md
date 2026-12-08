@@ -36,10 +36,13 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
 - **Remote control (Windows)**: view and control the screen in a browser tab, with no app to install on either side. It follows UAC prompts and the login screen, sends only changed regions, and has quality presets, special-key combos (Win, Alt+Tab, Ctrl+Shift+Esc…) and "type text" for pasting passwords.
 - **Linux terminal**: a full interactive root shell in the browser (xterm.js), so `top`, `vim`, `htop` and tab completion work. It needs only bash, curl, and util-linux `script` on the server.
 - **File browser**: browse drives and folders, then upload (drag & drop), download (folders come as .zip / .tar.gz), rename, delete, or create folders.
-- **Send a file during remote control**: while connected, click **Send file…** in the remote control toolbar, or drop a file from your computer onto the remote screen. The panel shows upload progress and says when the device has saved it.
-  - **Windows** saves to `C:\Users\Public\Desktop` by default, so the file appears on the user's desktop. You can change the folder; the viewer remembers it, and creates it if it doesn't exist. A file with the same name is replaced.
-  - **Android phones** save it in the phone's **Download** folder and show a "File received from IT" notification (needs agent app 1.261208.1217 or later).
-  - Needs the **file transfer** permission. The button is hidden for users without it.
+- **Send a file while connected**: click **Send file…** in the toolbar, or drop a file from your computer onto the window. The panel shows upload progress and says when the device has saved it. Where to find it:
+  - **Windows:** the Remote control window, and the PowerShell / Command Prompt windows. Saves to `C:\Users\Public\Desktop` by default, so the file appears on the user's desktop.
+  - **Linux and macOS:** the Terminal window. Saves to `/tmp` by default.
+  - **Android phones:** the Remote control window. Saves to the phone's **Download** folder and shows a "File received from IT" notification (needs agent app 1.261208.1217 or later).
+  - **pfSense and BusyBox / NAS appliances:** these have no live session, so the button is on the device's **Run command** tab. Saves to `/tmp` by default.
+  - You can change the folder; it's remembered per platform and created if it doesn't exist. A file with the same name is replaced.
+  - The button stays greyed out until the session connects. It needs the **file transfer** permission and is hidden for users without it.
 - **OS patching**: scan for updates with Windows Update or apt/dnf/yum/zypper, then install all or selected updates with optional automatic reboot. Devices are scanned automatically every 24 h.
 - **Patch manager**: has a **Dashboard**, **Devices**, **Approvals** and **Policies**.
   - **Dashboard**: compliance score, devices patching now, no patch inventory, reboot needed, WSUS in use, no policy, and updates awaiting approval.

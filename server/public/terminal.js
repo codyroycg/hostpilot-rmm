@@ -1,4 +1,5 @@
 // HostPilot RMM terminal viewer (Linux devices)
+import { attachSendFile } from './sendfile.js';
 const $ = (s) => document.querySelector(s);
 // #<agent id>[/cmd|/powershell]
 const [agentId, shellName = ''] = decodeURIComponent(location.hash.slice(1)).split('/');
@@ -6,6 +7,7 @@ const SHELL_LABEL = { cmd: 'Command Prompt', powershell: 'PowerShell' };
 const overlay = $('#t-overlay');
 let ws = null;
 let connected = false;
+let sendFile = null; // the "Send file…" button (sendfile.js)
 
 const term = new window.Terminal({
   cursorBlink: true,
@@ -25,6 +27,7 @@ function setStatus(text, cls = 'info', overlayText = null) {
   b.className = `badge ${cls}`;
   overlay.textContent = overlayText || '';
   overlay.classList.toggle('hidden', !overlayText);
+  if (sendFile) sendFile.refresh();
 }
 
 const send = (m) => { if (ws && ws.readyState === 1) ws.send(m); };
@@ -75,6 +78,7 @@ async function start() {
     $('#t-host').textContent = a.hostname;
     $('#t-kind').textContent = a.platform === 'windows' ? `${label} · SYSTEM · hidden from the user` : 'root shell';
     document.title = `${a.hostname} · ${label}`;
+    sendFile = attachSendFile({ agentId, platform: a.platform, mount: $('#t-file-slot'), isConnected: () => connected, dropOnWindow: true, onClose: () => term.focus() });
     const r = await fetch(`/api/agents/${encodeURIComponent(agentId)}/terminal`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ shell: shellName || 'powershell' }) });
     const s = await r.json();
     if (!r.ok) throw new Error(s.error || 'Could not start terminal');
@@ -97,6 +101,7 @@ function connect({ session, token }) {
     if (m.state === 'connected') {
       connected = true;
       setStatus('connected', 'ok', null);
+      sendFile?.refresh();
       fit.fit(); sendSize();
       term.focus();
     } else if (m.state === 'ended') {
@@ -108,6 +113,7 @@ function connect({ session, token }) {
     if (connected) setStatus('disconnected', 'bad', 'Disconnected.');
     else if (!overlay.textContent || overlay.textContent.startsWith('Waiting')) setStatus('disconnected', 'bad', 'Could not connect to the device.');
     connected = false;
+    sendFile?.refresh();
   };
 }
 
@@ -124,6 +130,7 @@ $('#t-end').addEventListener('click', () => {
   if (ws) ws.close();
   connected = false;
   setStatus('ended', 'bad', 'You ended the session. You can close this tab.');
+  sendFile?.refresh();
 });
 window.addEventListener('beforeunload', () => { if (ws) ws.close(); });
 
