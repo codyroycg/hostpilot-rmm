@@ -63,7 +63,8 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
   - **Search palette** (Ctrl+K or the search box): devices by name, ID, IP, serial or user; clients, scripts, contacts and pages. Searching a script on a device page runs it there.
   - **+ New menu**: client, contact, script, policy, patch policy or network.
   - **Bell**: notifies you when commands and scripts you started finish.
-  - **Preferences**: light, dark or auto theme, show object IDs, and the Devices-list **column chooser** (show, hide, reorder; 20+ columns). The Devices search matches every field.
+  - **Look**: the whole console uses the style of the device Network tab. It has charcoal panels, light large numbers, and charts with cyan lines, a dashed grid and an orange average line; hover over a chart to see its values. Status colours are green, orange, red and grey.
+  - **Preferences**: theme (dark by default, or light), show object IDs, and the Devices-list **column chooser** (show, hide, reorder; 20+ columns). The Devices search matches every field.
   - All of these are saved per user.
 - **Contacts**: people per client (name, email, phone, title). Assign one to each device; they show on the device, in search and in reports.
 - **Device history**: one timeline per device covering start-ups, sign-ins, software installs, updates and removals, OS/agent/IP changes, roles, patch windows, commands and scripts, alerts, chat and technician actions.

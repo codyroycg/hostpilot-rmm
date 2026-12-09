@@ -217,34 +217,27 @@ const fmtFreq = (mhz) => (mhz == null || !(mhz > 0) ? '—' : mhz >= 1000 ? `${(
 const niceCeil = (v) => { const p = 10 ** Math.floor(Math.log10(v)); return [1, 2, 5, 10].map((m) => m * p).find((n) => n >= v); };
 
 /** rows: [{ts, key: value}]; percent series by default, or { rate: true } for bytes/second (auto-scaled). */
+// Drawn by ndChart (the Network tab's style): dashed grid, labelled axes, an orange average line for single-series
+// charts, and values on hover.
 function chart(rows, series, { hours = 24, rate = false } = {}) {
-  const W = 600, H = 160;
-  const end = Date.now(), start = end - hours * 3600000;
-  const x = (ts) => ((ts - start) / (end - start)) * W;
-  let top = 100, scaleNote = '';
+  const to = Date.now(), from = to - hours * 3600000;
+  const data = rows.map((r) => ({ ts: r.ts, v: series.map(([k]) => (r[k] == null ? null : rate ? r[k] * 8 : r[k])) }));
+  let note = '';
   if (rate) {
-    const peak = Math.max(0, ...rows.flatMap((r) => series.map(([k]) => r[k] || 0)));
-    top = niceCeil(Math.max(peak * 8, 8000)) / 8; // chart in bits, scale to a round number of bits/s
-    scaleNote = `<span class="muted">scale 0 – ${fmtBits(top * 8)} · peak ${fmtBits(peak * 8)}</span>`;
+    const peak = Math.max(0, ...data.flatMap((r) => r.v.map((v) => v || 0)));
+    note = `<span class="muted">peak ${fmtBits(peak)}</span>`;
   }
-  const y = (v) => H - (Math.max(0, Math.min(top, v)) / top) * H;
-  const grid = [0.25, 0.5, 0.75].map((g) => `<line class="grid-line" x1="0" x2="${W}" y1="${y(g * top)}" y2="${y(g * top)}"/>`).join('');
-  const gapMs = hours < 1 ? 10000 : Math.max(5 * 60000, (hours * 3600000) / 150);
-  const paths = series.map(([key, , color]) => {
-    let d = '', prev = null;
-    for (const r of rows) {
-      if (r[key] == null) { prev = null; continue; }
-      d += `${prev && r.ts - prev < gapMs ? 'L' : 'M'}${x(r.ts).toFixed(1)},${y(r[key]).toFixed(1)}`;
-      prev = r.ts;
-    }
-    return `<path d="${d}" stroke="${color}"/>`;
-  }).join('');
-  const legend = series.map(([, label, color]) => `<span><i style="background:${color}"></i>${label}</span>`).join('') + scaleNote;
-  const t = (ms) => new Date(ms).toLocaleString([], hours > 48 ? { month: 'short', day: 'numeric' }
-    : hours < 1 ? { hour: '2-digit', minute: '2-digit', second: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
-  return `<div class="legend">${legend}</div>
-    <svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${grid}${paths}</svg>
-    <div class="chart-axis"><span>${t(start)}</span><span>${t((start + end) / 2)}</span><span>now</span></div>`;
+  const legend = series.map(([, label, color]) => `<span><i style="background:${color}"></i>${label}</span>`).join('') + note;
+  const one = series.length === 1;
+  return `<div class="legend">${legend}${one ? '<span><i style="background:var(--avg)"></i>Average</span>' : ''}</div>` + ndHoverChart(data, {
+    from, to, h: 190, avg: one,
+    series: series.map(([, label, color]) => ({ label, color })),
+    gapMs: hours < 1 ? 10000 : Math.max(5 * 60000, (hours * 3600000) / 150),
+    yLabel: rate ? 'bits/sec' : 'percent', fixedMax: rate ? 0 : 100, minMax: 8000,
+    fmtY: rate ? ndShort : (v) => `${Math.round(v)}%`,
+    fmtTip: rate ? ndBits : (v) => (v == null ? '—' : `${Number(v).toFixed(1)}%`),
+    empty: 'No data in this period',
+  });
 }
 
 // ---------------- layout & routing ----------------
@@ -472,7 +465,8 @@ const listCard = (title, rows, empty, link = '') => `<div class="card flush"><h2
   <div class="table-wrap"><table class="dash"><tbody>${rows || `<tr><td class="empty">${empty}</td></tr>`}</tbody></table></div></div>`;
 
 // ---- dashboard widgets: donuts, bar charts and count legends ----
-const WC = { red: '#e53b2f', amber: '#f4b400', blue: '#1f7fd1', gray: '#7b8591', green: '#21a446', pink: '#e2338f', teal: '#14b3a4', purple: '#8b5cf6', olive: '#b5b52a', orange: '#f07c1b' };
+// widget colours: the status-tile palette of the Network tab (green / orange / red / grey) plus a few accents
+const WC = { red: '#ea5a44', amber: '#f2b233', blue: '#3fc6e0', gray: '#8d96a5', green: '#3ccf6e', pink: '#e2589b', teal: '#2a9d80', purple: '#9b7cf0', olive: '#b5b52a', orange: '#f08a3a' };
 // parts: [[value, color, label, href?]]
 function wLegend(parts) {
   return `<div class="wlegend">${parts.map(([v, c, l, href]) => `<${href ? `a href="${href}"` : 'div'} class="wl-row"><span class="wl-n" style="background:${c}">${v}</span><span class="wl-l">${esc(l)}</span></${href ? 'a' : 'div'}>`).join('')}</div>`;
@@ -2114,7 +2108,8 @@ function ndShort(v) {
 }
 const ndPps = (v) => (v == null ? '—' : v >= 1000 ? ndShort(v) : v >= 10 ? Math.round(v) : v.toFixed(1));
 const ndNice = (v) => { const p = 10 ** Math.floor(Math.log10(v)); const m = v / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; };
-const ndTime = (ts, span) => new Date(ts).toLocaleTimeString([], span <= 2 * 60000 ? { hour: '2-digit', minute: '2-digit', second: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
+const ndTime = (ts, span) => (span > 48 * 3600000 ? new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric' })
+  : new Date(ts).toLocaleTimeString([], span <= 2 * 60000 ? { hour: '2-digit', minute: '2-digit', second: '2-digit' } : { hour: '2-digit', minute: '2-digit' }));
 const ND_GEOM = { W: 560, L: 52, R: 12, T: 12, B: 24 };
 
 /** Line/area chart in the NOC dashboard style. rows: [{ts, v: [..per series]}]; series: [{label, color, area}] */
@@ -2122,13 +2117,14 @@ function ndChart(rows, o) {
   const { W, L, R, T, B } = ND_GEOM, H = o.h || 200, pw = W - L - R, ph = H - T - B;
   const vals = rows.flatMap((r) => r.v).filter((v) => v != null);
   if (!vals.length) return `<div class="nd-empty">${o.empty || 'Waiting for data…'}</div>`;
-  const max = ndNice(Math.max(...vals, o.minMax || 1));
+  const max = o.fixedMax || ndNice(Math.max(...vals, o.minMax || 1));
+  const gap = o.gapMs || 7000;
   const x = (ts) => (L + ((ts - o.from) / (o.to - o.from)) * pw).toFixed(1);
   const y = (v) => (T + ph - (Math.min(v, max) / max) * ph).toFixed(1);
   let g = '';
   for (let i = 0; i <= 4; i++) {
     const v = (max * i) / 4, yy = y(v);
-    g += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="${i ? '#353b46' : '#4a5160'}" ${i ? 'stroke-dasharray="2 3"' : ''}/>`;
+    g += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" class="${i ? 'ndg' : 'nda'}"/>`;
     if (i) g += `<text x="${L - 6}" y="${Number(yy) + 4}" text-anchor="end">${o.fmtY(v)}</text>`;
   }
   for (let i = 0; i <= 4; i++) {
@@ -2148,21 +2144,63 @@ function ndChart(rows, o) {
     let prevTs = 0;
     for (const r of rows) {
       const v = r.v[k];
-      if (v == null || (prevTs && r.ts - prevTs > 7000)) flush();
+      if (v == null || (prevTs && r.ts - prevTs > gap)) flush();
       if (v != null) run.push([x(r.ts), y(v)]);
       prevTs = r.ts;
     }
     flush();
-    if (fill) g += `<path d="${fill}" fill="${s.color}" fill-opacity="${s.opacity ?? 0.75}" stroke="none"/>`;
-    if (d && !s.area) g += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6" stroke-linejoin="round"/>`;
+    if (fill) g += `<path d="${fill}" style="fill:${s.color};fill-opacity:${s.opacity ?? 0.75}"/>`;
+    if (d && !s.area) g += `<path d="${d}" style="fill:none;stroke:${s.color};stroke-width:1.6;stroke-linejoin:round"/>`;
   });
   if (o.avg) {
     const av = rows.map((r) => r.v[0]).filter((v) => v != null);
     const m = av.reduce((p, c) => p + c, 0) / (av.length || 1);
-    g += `<line x1="${L}" x2="${W - R}" y1="${y(m)}" y2="${y(m)}" stroke="#e8892b" stroke-width="1.4"><title>Average ${o.fmtTip(m)}</title></line>`;
+    g += `<line x1="${L}" x2="${W - R}" y1="${y(m)}" y2="${y(m)}" class="ndavg"><title>Average ${o.fmtTip(m)}</title></line>`;
   }
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${g}</svg>`;
 }
+
+/** Hover readout for an ndChart: a cursor line and the values at the sample nearest to fx (0..1 across the chart). */
+function ndTip(box, c, fx) {
+  const tip = box.querySelector('.nd-tip'), cur = box.querySelector('.nd-cur');
+  const hide = () => { tip.classList.add('hidden'); cur.classList.add('hidden'); };
+  if (fx == null || !c || !c.rows.length) return hide();
+  const { W, L, R, T, B } = ND_GEOM, svg = box.querySelector('svg');
+  if (!svg) return hide();
+  const ts = c.from + ((fx * W - L) / (W - L - R)) * (c.to - c.from);
+  let best = null;
+  for (const r of c.rows) if (r.v.some((v) => v != null) && (!best || Math.abs(r.ts - ts) < Math.abs(best.ts - ts))) best = r;
+  if (!best || Math.abs(best.ts - ts) > (c.gapMs || 8000)) return hide();
+  const scale = svg.clientWidth / W, px = (L + ((best.ts - c.from) / (c.to - c.from)) * (W - L - R)) * scale;
+  cur.style.cssText = `position:absolute;left:${px}px;top:${T * scale}px;height:${(svg.clientHeight - (T + B) * scale)}px;width:1px;background:rgba(255,255,255,.4);pointer-events:none`;
+  cur.classList.remove('hidden');
+  const when = c.to - c.from > 86400000 ? new Date(best.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : new Date(best.ts).toLocaleTimeString();
+  tip.innerHTML = `<div class="t">${when}</div>${c.series.map((s, k) => `<div><span class="nd-dot" style="background:${s.color}"></span>${s.label}: <b>${c.fmt(best.v[k])}</b></div>`).join('')}`;
+  tip.classList.remove('hidden');
+  const tw = tip.offsetWidth;
+  tip.style.left = `${px + 12 + tw > svg.clientWidth ? px - tw - 12 : px + 12}px`;
+  tip.style.top = `${T * scale}px`;
+}
+
+// charts rendered as HTML strings elsewhere (overview, dashboard): their hover data lives here, keyed by data-ndc
+const ND_REG = new Map();
+let ndSeq = 0;
+function ndHoverChart(rows, o) {
+  if (ND_REG.size > 60) for (const k of ND_REG.keys()) if (!document.querySelector(`[data-ndc="${k}"]`)) ND_REG.delete(k);
+  const id = ++ndSeq;
+  ND_REG.set(id, { rows, from: o.from, to: o.to, series: o.series, fmt: o.fmtTip, gapMs: o.gapMs });
+  return `<div class="nd-chart" data-ndc="${id}"><div class="nd-svg">${ndChart(rows, o)}</div><div class="nd-cur hidden"></div><div class="nd-tip hidden"></div></div>`;
+}
+document.addEventListener('mousemove', (e) => {
+  const box = e.target.closest?.('[data-ndc]');
+  if (!box) return;
+  const rect = box.getBoundingClientRect();
+  ndTip(box, ND_REG.get(Number(box.dataset.ndc)), (e.clientX - rect.left) / rect.width);
+});
+document.addEventListener('mouseout', (e) => {
+  const box = e.target.closest?.('[data-ndc]');
+  if (box && !box.contains(e.relatedTarget)) ndTip(box, null, null);
+});
 
 async function devNetwork(el, a) {
   const inv = new Map((a.net_ifaces || []).map((i) => [i.name, i]));
@@ -2212,26 +2250,7 @@ async function devNetwork(el, a) {
   $('#nd-root').addEventListener('click', (e) => { const t = e.target.closest('[data-if]'); if (t) pick(t.dataset.if); });
 
   // hover: a cursor line and the values at the nearest sample
-  const showTip = (id) => {
-    const box = $(`#nd-root .nd-chart[data-c="${id}"]`), c = charts[id], fx = mouse[id];
-    if (!box) return;
-    const tip = box.querySelector('.nd-tip'), cur = box.querySelector('.nd-cur');
-    if (fx == null || !c || !c.rows.length) { tip.classList.add('hidden'); cur.classList.add('hidden'); return; }
-    const { W, L, R, T, B } = ND_GEOM, svg = box.querySelector('svg');
-    if (!svg) return;
-    const ts = c.from + ((fx * W - L) / (W - L - R)) * (c.to - c.from);
-    let best = null;
-    for (const r of c.rows) if (r.v.some((v) => v != null) && (!best || Math.abs(r.ts - ts) < Math.abs(best.ts - ts))) best = r;
-    if (!best || Math.abs(best.ts - ts) > 8000) { tip.classList.add('hidden'); cur.classList.add('hidden'); return; }
-    const scale = svg.clientWidth / W, px = (L + ((best.ts - c.from) / (c.to - c.from)) * (W - L - R)) * scale;
-    cur.style.cssText = `position:absolute;left:${px}px;top:${T * scale}px;height:${(svg.clientHeight - (T + B) * scale)}px;width:1px;background:rgba(255,255,255,.4);pointer-events:none`;
-    cur.classList.remove('hidden');
-    tip.innerHTML = `<div class="t">${new Date(best.ts).toLocaleTimeString()}</div>${c.series.map((s, k) => `<div><span class="nd-dot" style="background:${s.color}"></span>${s.label}: <b>${c.fmt(best.v[k])}</b></div>`).join('')}`;
-    tip.classList.remove('hidden');
-    const tw = tip.offsetWidth;
-    tip.style.left = `${px + 12 + tw > svg.clientWidth ? px - tw - 12 : px + 12}px`;
-    tip.style.top = `${T * scale}px`;
-  };
+  const showTip = (id) => { const box = $(`#nd-root .nd-chart[data-c="${id}"]`); if (box) ndTip(box, charts[id], mouse[id]); };
   $('#nd-root').addEventListener('mousemove', (e) => {
     const box = e.target.closest('.nd-chart');
     if (!box) return;
@@ -4310,8 +4329,8 @@ function preferencesModal() {
   const p = state.prefs;
   const m = openModal('Preferences', `<p class="small muted">These apply to your account only, on every browser you sign in with.</p>
     <div class="field"><label>Theme</label><select id="pf-theme">
-      <option value="auto" ${p.theme === 'auto' ? 'selected' : ''}>Match my device (light or dark)</option>
-      <option value="light" ${p.theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${p.theme === 'dark' ? 'selected' : ''}>Dark</option></select></div>
+      <option value="auto" ${p.theme !== 'light' ? 'selected' : ''}>Dark (default)</option>
+      <option value="light" ${p.theme === 'light' ? 'selected' : ''}>Light</option></select></div>
     <label class="check"><input type="checkbox" id="pf-ids" ${p.show_ids ? 'checked' : ''}> Show object IDs (devices, clients, scripts, policies)</label>
     <div class="field" style="margin-top:14px"><label>Favorites</label>${(p.favorites || []).length
       ? `<div class="fav-edit">${p.favorites.map((f, i) => `<div class="row" style="justify-content:space-between"><span>★ ${esc(f.label)} <span class="small muted mono">${esc(f.href)}</span></span><button class="btn sm" data-unfav="${i}">Remove</button></div>`).join('')}</div>`
