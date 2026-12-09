@@ -1,5 +1,5 @@
 # HostPilot task: USB devices, connected now or seen before (Windows remembers every device it has installed)
-# Output: U\tconnected 0|1\tname\tmanufacturer\tclass\tvid\tpid\tserial\thub 0|1\tlast_arrival_unix\tlast_removal_unix\tinstance_id
+# Output: U\tconnected 0|1\tname\tmanufacturer\tclass\tvid\tpid\tserial\thub 0|1\tlast_arrival_unix\tlast_removal_unix\tinstance_id\tdisabled 0|1
 #__ARGS__
 $ErrorActionPreference = 'Continue'
 function Clean($v) { ([string]$v -replace "[`t`r`n]", ' ').Trim() }
@@ -31,7 +31,7 @@ foreach ($d in $devs) {
     $mfr = [string]$d.Manufacturer
     if ($mfr -match '^\(Standard|^Compatible USB|^Microsoft$' -and $name -notmatch 'Microsoft|Xbox') { $mfr = '' }
     $fields = @([int][bool]$d.Present, $name, $mfr, $d.Class, $vid, $pidv, $serial, $hub,
-        (UnixOf (@($props["$id|DEVPKEY_Device_LastArrivalDate"])[0])), (UnixOf (@($props["$id|DEVPKEY_Device_LastRemovalDate"])[0])), $id) |
+        (UnixOf (@($props["$id|DEVPKEY_Device_LastArrivalDate"])[0])), (UnixOf (@($props["$id|DEVPKEY_Device_LastRemovalDate"])[0])), $id, [int]($d.ConfigManagerErrorCode -eq 22)) |
         ForEach-Object { Clean $_ }
     "U`t" + ($fields -join "`t")
 }

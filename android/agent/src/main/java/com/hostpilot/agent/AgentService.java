@@ -236,6 +236,9 @@ public class AgentService extends Service {
     /** Runs the commands in a poll answer. Returns true when the device should check in again right away. */
     private boolean handlePoll(JSONObject p) throws IOException, JSONException {
         offerUpdate(p.optString("version", ""), p.optString("version_name", ""));
+        moveServer(p.optString("move_to", ""));
+        if (p.has("privacy")) Prefs.setPrivacy(this, p.optBoolean("privacy"));
+        if (p.optInt("track", 0) > 0) Tracker.request(this, p.optInt("track"));
         if (p.optBoolean("want_inventory")) sendInventory();
         JSONArray jobs = p.optJSONArray("jobs");
         boolean again = false;
@@ -246,6 +249,38 @@ public class AgentService extends Service {
             }
         }
         return again;
+    }
+
+    private String moveTried = "";
+    private long moveAt = 0;
+
+    /**
+     * The server asked this device to use a new address (Settings → Server address → move agents). The new address
+     * must answer for this device with its own credentials (same server, valid certificate) before it's saved;
+     * otherwise the old one is kept and the server is told why. Each address is tried at most every 15 minutes.
+     */
+    private void moveServer(String to) {
+        String cur = Prefs.server(this);
+        to = to == null ? "" : to.trim().replaceAll("/+$", "");
+        if (to.isEmpty() || to.equals(cur) || !to.matches("https?://[A-Za-z0-9.\\-]+(:\\d{1,5})?")) return;
+        long now = SystemClock.elapsedRealtime();
+        if (to.equals(moveTried) && now - moveAt < 15 * 60 * 1000L) return;
+        moveTried = to;
+        moveAt = now;
+        try {
+            JSONObject r = Net.call(to, Prefs.agentId(this), Prefs.secret(this), "GET", "/api/agent/hello", null, 20000);
+            if (!Prefs.agentId(this).equals(r.optString("agent_id"))) throw new IOException(to + " answered, but not as this HostPilot server");
+        } catch (Exception e) {
+            String err = e.getMessage() == null ? e.toString() : e.getMessage();
+            Log.w(TAG, "move to " + to + " failed: " + err);
+            try {
+                JSONObject b = new JSONObject().put("url", to).put("error", err);
+                Net.call(this, "POST", "/api/agent/move-result", b, 20000);
+            } catch (Exception ignored) { /* reported next time */ }
+            return;
+        }
+        Prefs.setServer(this, to);
+        Log.i(TAG, "moved from " + cur + " to " + to);
     }
 
     /** One check-in: report status, then fetch and run waiting commands. Returns true to check in again right away. */

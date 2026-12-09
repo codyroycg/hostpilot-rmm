@@ -44,7 +44,7 @@ log() {
 
 # api METHOD PATH [BODYFILE] [TIMEOUT]
 api() {
-  local args=(-sS --fail --max-time "${4:-30}" -X "$1" -H "X-Agent-Id: $AGENT_ID" -H "X-Agent-Secret: $SECRET")
+  local args=(-sS --fail --max-time "${4:-30}" -X "$1" -H "X-Agent-Id: $AGENT_ID" -H "X-Agent-Secret: $SECRET" -H "X-Agent-Server: $SERVER")
   if [ -n "$3" ]; then args+=(-H 'Content-Type: application/json' --data-binary "@$3"); fi
   curl "${args[@]}" "$SERVER$2"
 }
@@ -258,6 +258,39 @@ set_status() {
   printf '%s %s %s\n' "$1" "$last_contact" "$2" > "$BASE/status" 2>/dev/null
 }
 
+# ---- moving to a new server address ----
+# The server asks (Settings → Server address → move agents). The new address must answer for this device with its
+# own credentials (same server, valid certificate) before config.env is changed; otherwise the agent stays put and
+# tells the server why. Each address is tried at most every 15 minutes, and only while no job is running.
+MOVE_TRIED=""; MOVE_AT=0
+move_server() {
+  mv_to="${1%/}"
+  [ -n "$mv_to" ] && [ "$mv_to" != "$SERVER" ] || return 0
+  case "$mv_to" in http://*|https://*) ;; *) return 0 ;; esac
+  case "${mv_to#*://}" in ''|*[!A-Za-z0-9.:-]*) log "move: ignoring address $mv_to"; return 0 ;; esac
+  [ "$(running_jobs)" -gt 0 ] && return 0
+  mv_now=$(date +%s)
+  if [ "$mv_to" = "$MOVE_TRIED" ] && [ $((mv_now - MOVE_AT)) -lt 900 ]; then return 0; fi
+  MOVE_TRIED="$mv_to"; MOVE_AT=$mv_now
+  log "server asked to move to $mv_to, checking it"
+  mv_ans="$(SERVER="$mv_to"; api GET "/api/agent/hello?format=text" "" 20 2>&1)"
+  if [ "$mv_ans" != "OK $AGENT_ID" ]; then
+    mv_err="$(printf '%s' "$mv_ans" | head -n 1 | tr -d '"\\' | tr -c 'A-Za-z0-9 .,:;()/_=-' ' ' | cut -c1-200)"
+    log "move to $mv_to failed: ${mv_err:-no answer}"
+    printf '{"url":"%s","error":"%s"}' "$mv_to" "${mv_err:-no answer from the new address}" > "$JOBDIR/.move.json"
+    api POST /api/agent/move-result "$JOBDIR/.move.json" 20 >/dev/null 2>&1
+    rm -f "$JOBDIR/.move.json"
+    return 0
+  fi
+  mv_cfg="$BASE/config.env"
+  if ! ( umask 077; sed "s|^SERVER=.*|SERVER='$mv_to'|" "$mv_cfg" > "$mv_cfg.new" ) || ! grep -q "^SERVER='$mv_to'\$" "$mv_cfg.new"; then
+    log "move to $mv_to: couldn't write $mv_cfg"; rm -f "$mv_cfg.new"; return 0
+  fi
+  cp -p "$mv_cfg" "$mv_cfg.bak" 2>/dev/null
+  mv -f "$mv_cfg.new" "$mv_cfg" && chmod 600 "$mv_cfg"
+  log "moved from $SERVER to $mv_to, restarting"
+  exit 0 # the service manager starts the agent again, now with the new address
+}
 log "agent $MY_VERSION starting (server $SERVER)"
 interval=60
 last_checkin=0
@@ -287,18 +320,20 @@ while true; do
   if resp=$(api GET "/api/agent/poll?wait=$wait_s&format=text" "" $((wait_s + 30))); then
     failures=0
     set_status connected
-    want_inv=0; srv_version=""
+    want_inv=0; srv_version=""; move_to=""
     while IFS=$'\t' read -r kind a b c d; do
       case "$kind" in
         VERSION) srv_version="$a" ;;
         INTERVAL) [ "$a" -ge 15 ] 2>/dev/null && interval="$a" ;;
         INV) want_inv=1 ;;
+        MOVE) move_to="$a" ;;
         JOB) start_job "$a" "$b" "$c" "$d" ;;
       esac
     done <<< "$resp"
     check_jobs
     [ "$want_inv" = 1 ] && send_inventory
     if [ -n "$srv_version" ] && [ "$srv_version" != "$MY_VERSION" ]; then self_update "$srv_version"; fi
+    [ -n "$move_to" ] && move_server "$move_to"
   else
     failures=$((failures + 1))
     log "poll failed (attempt $failures)"

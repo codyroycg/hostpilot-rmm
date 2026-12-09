@@ -58,6 +58,8 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
   - **Monitoring**: each role's services are monitored continuously.
   - **Dashboard**: grouped by category (Core services, Virtualization, Databases, Messaging, Web, Backup) with healthy or failing services per device.
   - **Alert level** per role: Off, Low (warning alerts) or High (critical alerts).
+  - **Stricter detection**: Hyper-V, IIS, Docker, MySQL and PostgreSQL count only on server editions (Windows) or when their own service runs (Linux). DNS, DHCP, file, mail and web roles on Linux need a port listening on a non-loopback address, so a local caching resolver or a desktop's print/file helper isn't reported as a server.
+  - **Automatic or by hand**: an admin can turn automatic detection off on the Role monitoring page (roles then change only when you click **Detect roles now** or set them). On a device's Overview, **Edit** next to *Server roles* sets the roles by hand; automatic detection then skips that device until you switch it back.
 - **Console conveniences**:
   - **Favorites**: ☆ next to any page title pins it to the top of the menu.
   - **Search palette** (Ctrl+K or the search box): devices by name, ID, IP, serial or user; clients, scripts, contacts and pages. Searching a script on a device page runs it there.
@@ -150,6 +152,18 @@ docker compose --profile https up -d --build
 
 Point the DNS A record at the server, open ports 80/443, and remove the `8080` port mapping from `docker-compose.yml` once HTTPS works. You can use your own reverse proxy (Traefik, nginx, Cloudflare Tunnel…) instead. Allow ≥ 60 s read timeouts, because agents long-poll.
 
+#### Moving agents to a new address (switching to HTTPS or a new domain)
+
+Each agent keeps the address it was installed with. To move them without reinstalling:
+
+1. Make the new address work first (DNS, certificate, proxy), and keep the old one working.
+2. **Settings → General → Server address**: enter the new address (for example `https://rmm.yourcompany.com`) and set **Devices installed with another address** to **Move them to this address**.
+3. Each device is told on its next poll. It first calls `/api/agent/hello` on the new address with its own credentials. It only switches if that address reaches this same server with a valid certificate. Then it saves the address (Windows `config.json`, Linux/macOS/pfSense/BusyBox `config.env`, with a `.bak` copy) and restarts. A device waits until no script is running, and retries a failed address every 15 minutes.
+4. The table under the setting shows which address each device uses, with "not encrypted" on `http://` addresses. A device that couldn't switch shows the reason, such as a certificate or DNS error, and stays on its old address.
+5. Once every device is on the new address, you can turn off the old one, for example by removing the `8080` port mapping.
+
+Devices that are offline move the next time they connect, as long as the old address still reaches the server. Android phones move once their HostPilot Agent app is updated to a build with this feature. The technician app is not affected: you enter its address yourself.
+
 Recommended hardening:
 - Use strong admin passwords and give technicians the `tech` role, not `admin`.
 - Restrict the web UI by IP or VPN at the proxy if you can. Agents only need `/agent/*`, `/install/*`, and `/api/agent/*`.
@@ -193,6 +207,52 @@ Limitations:
 - Linux desktops aren't supported. Linux servers are managed through the Run command console.
 
 If you use your own reverse proxy, make sure it forwards WebSocket upgrades for `/ws/remote`. Caddy does this automatically.
+
+#### Blank screen and lock input (Windows)
+
+Two buttons in the Remote control toolbar:
+
+- **Blank screen** covers the device's monitors with a black window that says the computer is being serviced. You keep seeing the real desktop: the window is excluded from screen capture. This needs Windows 10 version 2004 or later; on older versions the button reports an error and nothing is blanked, so you never work blind.
+- **Lock input** ignores the local keyboard and mouse. Your own input still works. **Ctrl+Alt+Del** can't be blocked (Windows reserves it), so the user can always reach the lock screen.
+
+Both end automatically when the session ends, the helper exits, or the connection drops. The UAC prompt and the lock screen run on a separate secure desktop and aren't blanked.
+
+#### Privacy mode (user-controlled)
+
+The person at the device can block remote access for privacy:
+
+- **Windows:** right-click the HostPilot tray icon → **Privacy mode (block remote access)**.
+- **Linux desktops:** the same item in the tray menu (`linux-tray.py`).
+- **Android:** the **Privacy mode** card in the HostPilot Agent app.
+- **macOS:** not available, as there is no menu-bar app yet.
+
+While it's on, technicians get an error when they open remote control, a screenshot, a terminal or live location tracking, and the device header shows a **🔒 privacy mode** badge. **Admins can still connect.** Each override is written to the audit log (`privacy.override`), and the user gets a chat message from "HostPilot" saying which administrator connected. Turning privacy mode on or off is also audited (`privacy.on` / `privacy.off`). Scripts, inventory, patching and monitoring keep working, because privacy mode is about someone seeing or controlling the screen.
+
+### Live location (GPS)
+
+Each Windows and Android device has a **Location** tab, and **Map** in the menu shows every device on one map:
+
+- **Android:** while the Location tab is open, the phone reports a fix about every 30 s (*Settings → `gps_interval`*, 5–300). It stops about 2 minutes after the tab is closed, so nothing is tracked while nobody is looking. The app needs location permission ("Allow all the time" for the screen-off case). **Locate** results are stored on the same track.
+- **Windows:** the tab starts a small job that reads the Windows location service (GPS if the computer has one, otherwise Wi-Fi positioning, which is usually within a few hundred metres, or worse on desktops). If Windows gives no position to the SYSTEM account, the job runs in the signed-in user's session instead. *Settings → Privacy → Location* must allow desktop apps. It stops on its own within about a minute of the tab being closed.
+- **Everything else** (Linux, macOS, pfSense, BusyBox) gets an **approximate** position from its public IP address: the city of the ISP, shown dashed in orange.
+
+Positions are kept for 30 days and shown as a track with time ranges (live, hour, day, week, month). The map uses OpenStreetMap tiles, loaded by the browser from `tile.openstreetmap.org` (the CSP allows only that host). For heavy use, put your own tile server or a commercial provider in `MAP_TILE` at the top of the map code in `public/app.js` and in `img-src` in `src/index.js`. Live tracking counts as remote access for privacy mode.
+
+### Internet provider (ISP)
+
+The server looks up each device's public IP at [ipinfo.io](https://ipinfo.io) and shows the provider on the Overview and as an optional **Internet provider** column in the device list. Each address is looked up once and cached for a week, and devices behind the same address share the result. The same lookup gives the approximate location used on the map.
+
+This sends your devices' **public IP addresses** to ipinfo.io. To turn it off, set `isp_lookup` to `0`. The free tier allows 50,000 lookups a month; for more, put a token in `ipinfo_token`. Both are settings (Settings API, or the `settings` table).
+
+### USB devices: disconnect and reconnect
+
+On the **Hardware** tab of a Windows or Linux device, each USB device has **Disconnect**, **Power-cycle** and **Reconnect** buttons. They are for troubleshooting a device that hangs, without anyone unplugging it:
+
+- **Windows:** the device is disabled and enabled with `pnputil` (Device Manager's *Disable device*). It shows as *disabled* until you reconnect it, including after a reboot.
+- **Linux:** the USB port is deauthorized through `/sys/bus/usb/devices/<port>/authorized`. This is undone by a reboot.
+- **Power-cycle** disconnects, waits (5 s by default, up to 10 minutes) and reconnects in one job. Use it for anything you rely on to reach the device.
+
+HostPilot warns before you disconnect hubs, keyboards and mice, and network adapters. Disconnecting the adapter the agent uses cuts the device off until it's reconnected locally or rebooted.
 
 ### Device tasks (files, updates, software, users)
 

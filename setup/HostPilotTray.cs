@@ -84,7 +84,38 @@ namespace HostPilot {
     readonly ToolStripMenuItem serverItem = new ToolStripMenuItem();
     readonly ToolStripMenuItem contactItem = new ToolStripMenuItem();
     readonly ToolStripMenuItem versionItem = new ToolStripMenuItem();
+    readonly ToolStripMenuItem privacyItem = new ToolStripMenuItem();
     readonly Icon[] icons = new Icon[4];
+    bool privacyBusy;
+
+    /** The server's privacy-mode state for this device (from the chat poll, or after a change). */
+    public void SetPrivacyShown(bool on) { if (!privacyBusy) privacyItem.Checked = on; }
+
+    // Privacy mode lives on the server (it refuses remote control, screenshots and the terminal), so it applies even
+    // when the agent restarts; it's per computer, whoever is signed in.
+    void TogglePrivacy() {
+      bool want = !privacyItem.Checked;
+      string server = ChatClient.Server(), token = ChatClient.Token();
+      if (server.Length == 0 || token.Length == 0) { icon.ShowBalloonTip(5000, "HostPilot", "Not connected to the HostPilot server yet, so privacy mode can't be changed.", ToolTipIcon.Warning); return; }
+      privacyBusy = true;
+      string json = "{\"on\":" + (want ? "true" : "false") + ",\"author\":\"" + Environment.UserName.Replace("\\", "").Replace("\"", "") + "\"}";
+      var ui = SynchronizationContext.Current;
+      var t = new Thread(delegate () {
+        string err = null;
+        try { ChatClient.Http("POST", server + "/api/chat/device/privacy?token=" + Uri.EscapeDataString(token), json, 15000); }
+        catch (Exception e) { err = e.Message; }
+        ui.Post(delegate {
+          privacyBusy = false;
+          if (err != null) { icon.ShowBalloonTip(5000, "HostPilot", "Privacy mode couldn't be changed: " + err, ToolTipIcon.Warning); return; }
+          privacyItem.Checked = want;
+          icon.ShowBalloonTip(5000, "HostPilot", want
+            ? "Privacy mode is on. IT support can't view or control this computer. Administrators can still connect in an emergency, and you'll be told when they do."
+            : "Privacy mode is off. IT support can connect to help you again.", ToolTipIcon.Info);
+        }, null);
+      });
+      t.IsBackground = true;
+      t.Start();
+    }
     AgentState? shown;
     DateTime updateRequested = DateTime.MinValue;
     string lastVersion;
@@ -111,6 +142,11 @@ namespace HostPilot {
       menu.Items.Add("Open a support ticket...", null, delegate { tickets.ShowNew(); });
       menu.Items.Add("My support tickets...", null, delegate { tickets.ShowList(0); });
       menu.Items.Add("Update agent now", null, delegate { UpdateNow(); });
+      menu.Items.Add(new ToolStripSeparator());
+      privacyItem.Text = "Privacy mode (block remote access)";
+      privacyItem.ToolTipText = "Stops IT support from viewing or controlling this computer, taking screenshots or opening a terminal. Administrators can still connect, and you'll be told when they do.";
+      privacyItem.Click += delegate { TogglePrivacy(); };
+      menu.Items.Add(privacyItem);
       menu.Opening += delegate { Refresh(); };
 
       icon.ContextMenuStrip = menu;
@@ -308,6 +344,7 @@ namespace HostPilot {
             }
           }
           loaded = true;
+          if (data.ContainsKey("privacy")) { bool p = data["privacy"] is bool && (bool)data["privacy"]; ui.Post(delegate { app.SetPrivacyShown(p); }, null); }
           if (msgs != null && msgs.Count > 0) {
             var copy = new List<Dictionary<string, object>>(history);
             bool pop = incoming;

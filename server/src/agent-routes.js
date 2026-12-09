@@ -12,7 +12,7 @@ import { onJobFinished } from './job-results.js';
 import { checkToken, receiveInto, sendFile } from './transfers.js';
 import { hostInput, hostOutput, hostClose } from './terminal.js';
 import { liveSample } from './live.js';
-import { chatTokenFor, devicePoll, deviceSend } from './chat.js';
+import { chatTokenFor, devicePoll, deviceSend, devicePrivacy, setPrivacy } from './chat.js';
 import { buildPkg } from './pkg.js';
 import { recordCheckinChanges, recordSoftwareChanges, deviceEvent } from './history.js';
 import { agentRoles, roleServices } from './roles.js';
@@ -20,6 +20,7 @@ import { receiveShot } from './screenshots.js';
 import { monitorServicesFor } from './monitors.js';
 import { stampApk } from './apk-config.js';
 import { failRemoteSession } from './remote.js';
+import { agentLocation, samplerPost, tracking, gpsInterval, storeFix } from './gps.js';
 
 const AGENT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agents');
 
@@ -75,12 +76,43 @@ function validToken(token) {
   return t;
 }
 
+/** "https://rmm.example.com:8443/" → "https://rmm.example.com:8443"; default ports dropped; '' if it isn't an http(s) address. */
+export function normOrigin(v) {
+  try {
+    const u = new URL(String(v || '').trim());
+    if (!/^https?:$/.test(u.protocol)) return '';
+    return `${u.protocol}//${u.host}`.toLowerCase(); // URL.host leaves out :443 / :80
+  } catch { return ''; }
+}
+
+/** The address a request came in on (as the agent sees the server). */
+function requestOrigin(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
+  return normOrigin(`${proto}://${req.headers['x-forwarded-host'] || req.headers.host}`);
+}
+
+/** The address an agent should switch to (Settings → Server address, with "move agents" on), or ''. */
+function moveTarget(a) {
+  const s = getSettings();
+  const to = normOrigin(s.server_url);
+  return s.move_agents && to && a.agent_origin && a.agent_origin !== to ? to : '';
+}
+
 function authAgent(ctx) {
   const id = ctx.req.headers['x-agent-id'];
   const secret = ctx.req.headers['x-agent-secret'];
   if (!id || !secret) throw new HttpError(401, 'Missing agent credentials');
   const a = get('SELECT * FROM agents WHERE id=?', String(id));
   if (!a || !safeEqualHex(a.secret_hash, sha256(String(secret)))) throw new HttpError(401, 'Unknown agent');
+  // agents report the address they're configured with (X-Agent-Server). Older agents and job scripts don't: for
+  // those, the address the request came in on is only a first guess (a proxy may hide https), never an update.
+  const origin = normOrigin(ctx.req.headers['x-agent-server']) || (a.agent_origin ? '' : requestOrigin(ctx.req));
+  if (origin && origin !== a.agent_origin) {
+    // a device that has switched to a new address: forget the last failed attempt
+    run('UPDATE agents SET agent_origin=?, move_error=NULL WHERE id=?', origin, a.id);
+    if (a.agent_origin) console.log(`[move] ${a.hostname} (${a.id}) now uses ${origin} (was ${a.agent_origin})`);
+    a.agent_origin = origin;
+  }
   const t = Date.now();
   // a router/firewall that reported a public WAN address keeps it: the server may sit behind it and see a LAN address
   run("UPDATE agents SET last_seen=?, public_ip=COALESCE(NULLIF(wan_ip, ''), ?) WHERE id=?", t, clientIp(ctx.req), a.id);
@@ -219,6 +251,9 @@ route('POST', '/api/agent/checkin', (ctx) => {
   if (a.platform === 'android' && b.mobile && typeof b.mobile === 'object') {
     const m = JSON.stringify(b.mobile);
     if (m.length <= 16384) fields.mobile = m;
+    // a Locate result: keep it on the device's location track too (the same fix again is just refreshed)
+    const l = b.mobile.location;
+    if (l && typeof l === 'object' && l.lat != null) { try { storeFix(a.id, l, l.provider || 'android'); } catch { /* bad fix: ignore */ } }
   }
   let services = null;
   if (Array.isArray(b.services)) {
@@ -349,6 +384,8 @@ route('GET', '/api/agent/poll', async (ctx) => {
 
   if (ctx.query.get('format') === 'text') {
     const lines = [`VERSION\t${version}`, `INTERVAL\t${s.checkin_seconds}`];
+    const move = moveTarget(a);
+    if (move) lines.push(`MOVE\t${move}`);
     if (a.platform === 'linux') {
       // desktop tray icon (installed only on machines with a graphical desktop) and its chat token
       lines.push(`TRAY\t${s.tray_icon ? AGENT_FILES['tray-linux.py'].version : ''}`, `CHAT\t${chatTokenFor(a.id)}`);
@@ -365,10 +402,33 @@ route('GET', '/api/agent/poll', async (ctx) => {
   const trayVersion = s.tray_icon ? AGENT_FILES['tray.exe'].version : '';
   if (a.platform === 'android') {
     // the app compares versionCode (a number) to its own to offer an update
-    return { jobs, want_inventory: wantInv, version: String(androidMeta.versionCode || ''), version_name: androidMeta.versionName || '', checkin_seconds: s.checkin_seconds };
+    return { jobs, want_inventory: wantInv, version: String(androidMeta.versionCode || ''), version_name: androidMeta.versionName || '', checkin_seconds: s.checkin_seconds,
+      move_to: moveTarget(a) || undefined, privacy: !!a.privacy_mode, track: tracking(a.id) ? gpsInterval() : undefined };
   }
   return { jobs, want_inventory: wantInv, version, tray_version: trayVersion, checkin_seconds: s.checkin_seconds,
-    chat_token: a.platform === 'windows' ? chatTokenFor(a.id) : undefined };
+    chat_token: a.platform === 'windows' ? chatTokenFor(a.id) : undefined, move_to: moveTarget(a) || undefined };
+});
+
+// ---------- moving agents to a new server address ----------
+// Before switching, an agent calls this on the new address with its own credentials. Only the same HostPilot
+// server (same database) can answer with the agent's ID, so a typo, a wrong certificate or a proxy that doesn't
+// reach this server leaves the agent where it is.
+route('GET', '/api/agent/hello', (ctx) => {
+  const id = String(ctx.req.headers['x-agent-id'] || '');
+  const secret = String(ctx.req.headers['x-agent-secret'] || '');
+  const a = id && get('SELECT id, secret_hash FROM agents WHERE id=?', id);
+  if (!a || !secret || !safeEqualHex(a.secret_hash, sha256(secret))) throw new HttpError(401, 'Unknown agent');
+  if (ctx.query.get('format') === 'text') return sendText(ctx.res, 200, `OK ${a.id}\n`);
+  return { ok: true, agent_id: a.id };
+});
+
+// the agent couldn't reach the new address (reported on the old one); shown in Settings → Server address
+route('POST', '/api/agent/move-result', (ctx) => {
+  const a = authAgent(ctx);
+  const err = str(ctx.body?.error, 300) || 'unknown error';
+  run('UPDATE agents SET move_error=?, move_at=? WHERE id=?', `${str(ctx.body?.url, 200) || ''}: ${err}`.replace(/^: /, ''), Date.now(), a.id);
+  console.log(`[move] ${a.hostname} (${a.id}) couldn't switch: ${err}`);
+  return { ok: true };
 });
 
 function finishJob(a, jobId, { code, stdout, stderr, timedOut }) {
@@ -465,12 +525,27 @@ route('POST', '/api/term/:id/close', (ctx) => hostClose(ctx), { raw: true });
 // Chat from the tray icon (token = this device's chat token; only grants access to its own conversation)
 route('GET', '/api/chat/device/poll', async (ctx) => devicePoll(String(ctx.query.get('token') || ''), clampInt(ctx.query.get('after'), 0, 1e12, 0), clampInt(ctx.query.get('wait'), 0, 30, 0), ctx.res));
 route('POST', '/api/chat/device/send', (ctx) => deviceSend(String(ctx.query.get('token') || ''), ctx.body.author, ctx.body.body));
+// privacy mode from the tray icon (Windows, Linux): GET reads it, POST {on, author} sets it
+route('GET', '/api/chat/device/privacy', (ctx) => devicePrivacy(String(ctx.query.get('token') || '')));
+route('POST', '/api/chat/device/privacy', (ctx) => devicePrivacy(String(ctx.query.get('token') || ''), !!ctx.body?.on, ctx.body?.author));
+// privacy mode from the Android agent app (agent credentials)
+route('POST', '/api/agent/privacy', (ctx) => { const a = authAgent(ctx); return setPrivacy(a.id, !!ctx.body?.on, ctx.body?.author || 'phone user'); });
 
 // Screenshot upload from the device (single-use token created with the request)
 route('PUT', '/api/screenshot-upload/:id', (ctx) => receiveShot(ctx.params.id, ctx.query.get('token'), ctx.req), { raw: true });
 
 // Live performance samples (token in the URL identifies the session)
 route('POST', '/api/live/:id', async (ctx) => sendText(ctx.res, 200, await liveSample(ctx)), { raw: true });
+
+// ---------- live location ----------
+// Windows sampler (gps.watch): "lat lon acc speed heading" or "none <reason>"; answers "ok" or "stop"
+route('POST', '/api/gps/:id', async (ctx) => {
+  let body = '';
+  for await (const c of ctx.req) { body += c; if (body.length > 2000) break; }
+  return sendText(ctx.res, 200, samplerPost(String(ctx.params.id), ctx.query.get('token'), body));
+}, { raw: true });
+// Android agent: {lat, lon, acc, ts, speed, heading, provider}
+route('POST', '/api/agent/location', (ctx) => agentLocation(authAgent(ctx), ctx.body));
 
 // ---------- downloadable installers ----------
 // /download/<enrollment token>/<file>: the token is the secret (same as the one-line install commands),

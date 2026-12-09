@@ -73,6 +73,7 @@ namespace HostPilotRemote {
       cap.IsBackground = true;
       cap.Start();
       cap.Join(TimeSpan.FromHours(12));
+      Privacy.Stop();
       cts.Cancel();
       try { ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None).Wait(3000); } catch { }
       if (captureError != null) throw captureError;
@@ -234,9 +235,12 @@ namespace HostPilotRemote {
       }
     }
 
+    static readonly object sendLock = new object();
+    // the capture thread and the privacy-screen thread both send: a ClientWebSocket allows one send at a time
     static void Send(ArraySegment<byte> data, WebSocketMessageType type) {
-      ws.SendAsync(data, type, true, cts.Token).Wait();
+      lock (sendLock) ws.SendAsync(data, type, true, cts.Token).Wait();
     }
+    internal static void SendState(string json) { try { SendText(json); } catch { } }
 
     static void SendText(string s) {
       Send(new ArraySegment<byte>(Encoding.UTF8.GetBytes(s)), WebSocketMessageType.Text);
@@ -281,6 +285,8 @@ namespace HostPilotRemote {
             wantFull = true;
             break;
           case "full": wantFull = true; break;
+          case "blank": Privacy.SetBlank(p[1] == "1"); break;
+          case "block": Privacy.SetBlock(p[1] == "1"); break;
         }
       } catch { }
     }
@@ -330,11 +336,173 @@ namespace HostPilotRemote {
       }
     }
   }
+
+  // Privacy screen and input lock for the technician:
+  //  - blank: a black, click-through, topmost window over all monitors that is excluded from screen capture
+  //    (SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE, Windows 10 2004+), so the user sees black while the
+  //    technician still sees the desktop.
+  //  - block: low-level keyboard/mouse hooks that drop the local user's input but let the technician's injected
+  //    input through. Ctrl+Alt+Del always works (Windows doesn't let anything block it).
+  // Both live on one thread with a message loop, attached to the input desktop. They end with the session: this
+  // process exits, which removes the window and the hooks.
+  public static class Privacy {
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetThreadDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+    delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+
+    const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
+    static readonly object gate = new object();
+    static Thread thread;
+    static System.Windows.Forms.Control invoker;
+    static Curtain curtain;
+    static IntPtr kbHook = IntPtr.Zero, msHook = IntPtr.Zero;
+    static HookProc kbProc = KeyboardHook, msProc = MouseHook; // kept referenced so the GC doesn't collect them
+    static volatile bool blocking;
+    static bool blank;
+    static string error = "";
+
+    public static void SetBlank(bool on) { Run(delegate { DoBlank(on); }); }
+    public static void SetBlock(bool on) { Run(delegate { DoBlock(on); }); }
+    public static void Stop() {
+      blocking = false;
+      System.Windows.Forms.Control c = invoker;
+      if (c != null) { try { c.BeginInvoke((Action)delegate { DoBlock(false); DoBlank(false); System.Windows.Forms.Application.ExitThread(); }); } catch { } }
+    }
+
+    static void Run(Action a) {
+      lock (gate) {
+        if (thread == null) {
+          ManualResetEvent ready = new ManualResetEvent(false);
+          thread = new Thread(delegate () {
+            // must happen before this thread owns any window
+            IntPtr d = OpenInputDesktop(0, false, 0x10000000);
+            if (d != IntPtr.Zero) SetThreadDesktop(d);
+            invoker = new System.Windows.Forms.Control();
+            invoker.CreateControl();
+            IntPtr force = invoker.Handle;
+            ready.Set();
+            System.Windows.Forms.Application.Run();
+          });
+          thread.IsBackground = true;
+          thread.SetApartmentState(ApartmentState.STA);
+          thread.Start();
+          ready.WaitOne(10000);
+        }
+      }
+      try { invoker.BeginInvoke(a); } catch { }
+    }
+
+    static void Report() {
+      Host.SendState("{\"t\":\"privacy\",\"blank\":" + (blank ? "true" : "false") + ",\"block\":" + (blocking ? "true" : "false") +
+        ",\"error\":\"" + error.Replace("\\", "\\\\").Replace("\"", "'") + "\"}");
+    }
+
+    static void DoBlank(bool on) {
+      error = "";
+      if (on && curtain == null) {
+        curtain = new Curtain();
+        curtain.Show();
+        if (!SetWindowDisplayAffinity(curtain.Handle, WDA_EXCLUDEFROMCAPTURE)) {
+          // without it the technician would see the black screen too
+          error = "Blanking the screen needs Windows 10 version 2004 or newer (error " + Marshal.GetLastWin32Error() + ")";
+          curtain.Close(); curtain.Dispose(); curtain = null;
+        }
+      } else if (!on && curtain != null) {
+        curtain.Close(); curtain.Dispose(); curtain = null;
+      }
+      blank = curtain != null;
+      Report();
+    }
+
+    static void DoBlock(bool on) {
+      error = "";
+      if (on && kbHook == IntPtr.Zero) {
+        IntPtr mod = GetModuleHandle(null);
+        kbHook = SetWindowsHookEx(13, kbProc, mod, 0); // WH_KEYBOARD_LL
+        msHook = SetWindowsHookEx(14, msProc, mod, 0); // WH_MOUSE_LL
+        if (kbHook == IntPtr.Zero || msHook == IntPtr.Zero) {
+          error = "Couldn't lock the keyboard and mouse (error " + Marshal.GetLastWin32Error() + ")";
+          Unhook();
+        }
+      } else if (!on) {
+        Unhook();
+      }
+      blocking = kbHook != IntPtr.Zero;
+      Report();
+    }
+
+    static void Unhook() {
+      if (kbHook != IntPtr.Zero) UnhookWindowsHookEx(kbHook);
+      if (msHook != IntPtr.Zero) UnhookWindowsHookEx(msHook);
+      kbHook = msHook = IntPtr.Zero;
+      blocking = false;
+    }
+
+    // KBDLLHOOKSTRUCT.flags (offset 8) & LLKHF_INJECTED: the technician's keys come from SendInput
+    static IntPtr KeyboardHook(int code, IntPtr w, IntPtr l) {
+      if (code >= 0 && blocking && (Marshal.ReadInt32(l, 8) & 0x10) == 0) return (IntPtr)1;
+      return CallNextHookEx(kbHook, code, w, l);
+    }
+
+    // MSLLHOOKSTRUCT.flags (offset 12) & LLMHF_INJECTED
+    static IntPtr MouseHook(int code, IntPtr w, IntPtr l) {
+      if (code >= 0 && blocking && (Marshal.ReadInt32(l, 12) & 0x01) == 0) return (IntPtr)1;
+      return CallNextHookEx(msHook, code, w, l);
+    }
+
+    // Black full-screen window: never takes focus, lets clicks through (the technician clicks the apps under it).
+    sealed class Curtain : System.Windows.Forms.Form {
+      readonly System.Windows.Forms.Timer keepOnTop = new System.Windows.Forms.Timer();
+      public Curtain() {
+        FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+        Bounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+        BackColor = Color.Black;
+        TopMost = true;
+        System.Windows.Forms.Label l = new System.Windows.Forms.Label();
+        l.Text = "Your IT support team is working on this computer.\nPlease leave it on. The screen will come back when they're done.";
+        l.ForeColor = Color.FromArgb(150, 160, 175);
+        l.Font = new Font("Segoe UI", 16f);
+        l.TextAlign = ContentAlignment.MiddleCenter;
+        l.Dock = System.Windows.Forms.DockStyle.Fill;
+        Controls.Add(l);
+        keepOnTop.Interval = 1000;
+        keepOnTop.Tick += delegate {
+          Rectangle v = System.Windows.Forms.SystemInformation.VirtualScreen;
+          // HWND_TOPMOST, SWP_NOACTIVATE: stay above windows that make themselves topmost; follow monitor changes
+          SetWindowPos(Handle, new IntPtr(-1), v.X, v.Y, v.Width, v.Height, 0x0010);
+        };
+        keepOnTop.Start();
+      }
+      protected override bool ShowWithoutActivation { get { return true; } }
+      protected override System.Windows.Forms.CreateParams CreateParams {
+        get {
+          System.Windows.Forms.CreateParams cp = base.CreateParams;
+          // LAYERED | TRANSPARENT (click-through) | TOOLWINDOW (no Alt+Tab) | NOACTIVATE | TOPMOST
+          cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8;
+          return cp;
+        }
+      }
+      protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        SetLayeredWindowAttributes(Handle, 0, 255, 2); // LWA_ALPHA, fully opaque
+      }
+      protected override void Dispose(bool disposing) { if (disposing) keepOnTop.Dispose(); base.Dispose(disposing); }
+    }
+  }
 }
 '@
 
 try {
-    Add-Type -TypeDefinition $source -ReferencedAssemblies 'System.Drawing' -Language CSharp
+    Add-Type -TypeDefinition $source -ReferencedAssemblies 'System.Drawing', 'System.Windows.Forms' -Language CSharp
     Write-RemoteLog 'remote session starting'
     [HostPilotRemote.Host]::Run([string]$cfg.url)
     Write-RemoteLog 'remote session ended'

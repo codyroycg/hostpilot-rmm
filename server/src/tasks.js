@@ -9,6 +9,8 @@ import { buildTask } from './task-catalog.js';
 import { policyTargets, buildPolicyScript } from './policies.js';
 import { runPatchWindows } from './patching.js';
 import { expireShots } from './screenshots.js';
+import { updateIsps } from './isp.js';
+import { pruneLocations } from './gps.js';
 
 // Periodically scan online devices for OS updates (a few at a time).
 function autoUpdateScan() {
@@ -37,7 +39,7 @@ export function queueRoleDetect(agents, createdBy) {
 function autoRoleDetect() {
   const { role_scan_hours } = getSettings();
   if (!role_scan_hours) return;
-  const due = all(`SELECT id, hostname, platform FROM agents a WHERE platform IN ('windows','linux') AND (roles_at IS NULL OR roles_at < ?)
+  const due = all(`SELECT id, hostname, platform FROM agents a WHERE platform IN ('windows','linux') AND roles_manual IS NULL AND (roles_at IS NULL OR roles_at < ?)
                    AND last_seen > ? AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.agent_id=a.id AND j.task='roles.detect'
                    AND (j.status IN ('queued','running') OR j.created_at > ?)) LIMIT 20`,
   Date.now() - role_scan_hours * 3600000, Date.now() - 3 * 60000, Date.now() - 6 * 3600000);
@@ -216,4 +218,8 @@ export function startBackgroundTasks() {
   setInterval(safe('alerts', alertHousekeeping), 60_000);
   setInterval(safe('report', weeklyReport), 5 * 60_000);
   setTimeout(safe('warranty', checkWarranty), 45_000);
+  const isps = () => updateIsps().catch((e) => console.error('[task:isp]', e));
+  setInterval(isps, 2 * 60_000);
+  setInterval(safe('locations', pruneLocations), 3600_000);
+  setTimeout(isps, 20_000);
 }

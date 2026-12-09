@@ -26,7 +26,8 @@ $Base = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SelfPath = $MyInvocation.MyCommand.Path
 $Cfg = Get-Content (Join-Path $Base 'config.json') -Raw | ConvertFrom-Json
 $Server = ([string]$Cfg.server).TrimEnd('/')
-$Headers = @{ 'X-Agent-Id' = [string]$Cfg.agent_id; 'X-Agent-Secret' = [string]$Cfg.secret }
+# X-Agent-Server: the address this agent is configured with (Settings → Server address shows who still uses an old one)
+$Headers = @{ 'X-Agent-Id' = [string]$Cfg.agent_id; 'X-Agent-Secret' = [string]$Cfg.secret; 'X-Agent-Server' = $Server }
 # inherited by job processes (file transfers need to know where to send data)
 $env:HOSTPILOT_SERVER = $Server
 $env:PYTHONIOENCODING = 'utf-8'
@@ -463,6 +464,45 @@ function Update-Forced([string]$Reason, $JobId = $null) {
     }
 }
 
+# ---------------- moving to a new server address ----------------
+# The server asks (Settings → Server address → move agents). The new address must answer for this device with its
+# own credentials (same server, valid certificate) before config.json is changed; otherwise the agent stays put and
+# tells the server why. Each address is tried at most every 15 minutes, and only while no job is running.
+
+$script:MoveTried = @{}
+function Move-Server([string]$To) {
+    $To = $To.Trim().TrimEnd('/')
+    if (-not $To -or $To -eq $Server -or $To -notmatch '^https?://[A-Za-z0-9.\-]+(:\d{1,5})?$') { return }
+    if ($Running.Count -gt 0) { return }
+    $last = $script:MoveTried[$To]
+    if ($last -and ((Get-Date) - $last).TotalMinutes -lt 15) { return }
+    $script:MoveTried[$To] = Get-Date
+    Write-Log "server asked to move to $To, checking it"
+    try {
+        $r = Invoke-RestMethod -Uri "$To/api/agent/hello" -Headers $Headers -TimeoutSec 20 -UseBasicParsing
+        if ([string]$r.agent_id -ne [string]$Cfg.agent_id) { throw "$To answered, but not as this HostPilot server" }
+    } catch {
+        $err = $_.Exception.Message
+        Write-Log "move to $To failed: $err"
+        try { Invoke-Api POST '/api/agent/move-result' @{ url = $To; error = $err } 20 | Out-Null } catch {}
+        return
+    }
+    $cfgPath = Join-Path $Base 'config.json'
+    try {
+        Copy-Item -LiteralPath $cfgPath -Destination "$cfgPath.bak" -Force
+        $Cfg.server = $To
+        [IO.File]::WriteAllText("$cfgPath.new", ($Cfg | ConvertTo-Json), $Utf8)
+        Move-Item -LiteralPath "$cfgPath.new" -Destination $cfgPath -Force
+    } catch {
+        Write-Log "move to ${To}: couldn't save config.json: $($_.Exception.Message)"
+        $Cfg.server = $Server
+        return
+    }
+    Write-Log "moved from $Server to $To, restarting"
+    Set-AgentStatus 'connected' "Moved to $To"
+    exit 0
+}
+
 # ---------------- status for the tray icon ----------------
 # HKLM\SOFTWARE\HostPilot is readable by every user; the tray icon (HostPilotTray.exe) shows it.
 
@@ -589,6 +629,7 @@ while ($true) {
             }
         }
         if ($poll.version -and $poll.version -ne $MyVersion) { Update-Self ([string]$poll.version) }
+        if ($poll.move_to) { Move-Server ([string]$poll.move_to) }
     } catch {
         $failures++
         $status = $null

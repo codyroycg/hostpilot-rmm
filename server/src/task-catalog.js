@@ -183,6 +183,17 @@ export const TASKS = {
 
   'hardware.disks': { title: () => 'Read disk health (SMART)', timeout: 180, wait: 120, args: () => ({}) },
   'hardware.usb': { title: () => 'List USB devices', timeout: 120, wait: 90, args: () => ({}) },
+  // virtually unplug / replug a USB device (Windows: disable/enable in Device Manager; Linux: sysfs "authorized")
+  'hardware.usbctl': {
+    title: (a) => `${{ disable: 'Disconnect', enable: 'Reconnect', cycle: 'Power-cycle' }[a.action]} USB device ${a.label || a.id}`.trim(), timeout: 900, wait: 120,
+    args: (a, p) => {
+      const id = need(S(a.id, 300).trim(), 'USB device');
+      if (p === 'windows' ? !/^USB\\[\w&.#{}\-\\]+$/i.test(id) : !/^usb\/\d+-[\d.]+$/.test(id)) throw new HttpError(400, 'Invalid USB device');
+      const seconds = Math.round(Number(a.seconds ?? 5));
+      if (!Number.isFinite(seconds) || seconds < 1 || seconds > 600) throw new HttpError(400, 'Reconnect after 1-600 seconds');
+      return { id, action: oneOf(S(a.action), ['disable', 'enable', 'cycle'], 'action'), seconds: String(seconds), label: noCtl(a.label, 120, 'Name') };
+    },
+  },
   'hardware.printers': { title: () => 'List printers and scanners', timeout: 120, wait: 90, args: () => ({}) },
 
   'fw.list': { title: () => 'List firewall rules', timeout: 180, wait: 120, args: () => ({}) },
@@ -251,6 +262,10 @@ export const TASKS = {
     args: (a) => ({
       macs: need(S(a.macs, 400), 'MAC address'), bcasts: need(S(a.bcasts, 200), 'Broadcast address'), label: S(a.label, 120),
     }),
+  },
+  'gps.watch': {
+    internal: true, title: () => 'Live location', timeout: 3600,
+    args: (a) => ({ url: S(a.url), interval: String(Math.max(5, Math.min(300, Math.round(Number(a.interval) || 30)))) }),
   },
   'metrics.live': { internal: true, title: () => 'Live performance monitor', timeout: 3600, args: (a) => ({ url: S(a.url) }) },
   'netconn.watch': { internal: true, title: () => 'Network connection monitor', timeout: 3600, args: (a) => ({ url: S(a.url) }) },

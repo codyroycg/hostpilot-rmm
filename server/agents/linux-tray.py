@@ -424,6 +424,14 @@ class TrayApp:
         upd = Gtk.MenuItem(label='Update agent now')
         upd.connect('activate', lambda *a: self.update_now())
         self.menu.append(upd)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        # privacy mode lives on the server: it refuses remote control, screenshots and the terminal for technicians
+        # (admins can still connect, and the user gets a chat message when they do)
+        self.privacy_item = Gtk.CheckMenuItem(label='Privacy mode (block remote access)')
+        self.privacy_item.set_tooltip_text('Stops IT support from opening a terminal or taking screenshots on this computer. '
+                                           'Administrators can still connect, and you will be told when they do.')
+        self.privacy_handler = self.privacy_item.connect('toggled', lambda it: self.toggle_privacy(it.get_active()))
+        self.menu.append(self.privacy_item)
         self.menu.show_all()
 
         if Indicator:
@@ -542,6 +550,32 @@ class TrayApp:
         self.refresh()
         notify('HostPilot', 'Update requested. The agent will download the latest version and restart within about 30 seconds.')
 
+    # ---------- privacy mode ----------
+    def show_privacy(self, on):
+        """Shows the server's state without triggering a change."""
+        if self.privacy_item.get_active() != bool(on):
+            self.privacy_item.handler_block(self.privacy_handler)
+            self.privacy_item.set_active(bool(on))
+            self.privacy_item.handler_unblock(self.privacy_handler)
+        return False
+
+    def toggle_privacy(self, on):
+        def work():
+            res, err = self.ticket_call('POST', '/api/chat/device/privacy', {'on': bool(on)})
+            GLib.idle_add(done, res, err)
+
+        def done(res, err):
+            if err:
+                self.show_privacy(not on)
+                notify('HostPilot', "Privacy mode couldn't be changed: %s" % err)
+            else:
+                self.show_privacy(res.get('privacy'))
+                notify('HostPilot', 'Privacy mode is on. IT support cannot connect to this computer. Administrators can still '
+                       'connect in an emergency, and you will be told when they do.' if on else
+                       'Privacy mode is off. IT support can connect to help you again.')
+            return False
+        threading.Thread(target=work, daemon=True).start()
+
     # ---------- chat ----------
     def chat_url(self, path, **q):
         st = read_status()
@@ -571,6 +605,8 @@ class TrayApp:
                     if m.get('direction') == 'tech' and (self.loaded or not m.get('read_at')):
                         incoming = True
                 self.loaded = True
+                if 'privacy' in data:
+                    GLib.idle_add(self.show_privacy, data['privacy'])
                 if new:
                     GLib.idle_add(self.on_messages, incoming)
             except Exception:  # network errors, server restarts: retry

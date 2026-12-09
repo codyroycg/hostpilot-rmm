@@ -31,6 +31,7 @@ for (let i = 1; i <= 24; i++) VK[`F${i}`] = 111 + i;
 // right-click = Back, wheel = scroll; typed text goes into the focused field (or the lock screen's PIN pad).
 function phoneMode() {
   document.body.classList.add('remote-phone');
+  document.querySelectorAll('.win-only').forEach((el) => el.classList.add('hidden'));
   $('#r-keys').innerHTML = [['', 'Phone buttons…'], ['nav:back', '◀ Back'], ['nav:home', '● Home'], ['nav:recents', '▮▮ Recent apps'],
     ['nav:notifications', 'Notifications'], ['nav:quicksettings', 'Quick settings'], ['nav:wake', 'Wake the screen'], ['nav:unlock', 'Swipe the lock screen away'],
     ['nav:lock', 'Lock the screen'], ['nav:power', 'Power menu']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
@@ -48,6 +49,18 @@ function setStatus(text, cls = 'info', overlayText = null) {
 }
 
 const send = (msg) => { if (ws && ws.readyState === 1 && connected) ws.send(msg); };
+
+// Windows: blank the device's screen / lock its keyboard and mouse (the helper answers with {t:'privacy'})
+const privacy = { blank: false, block: false };
+function showPrivacy() {
+  const b = $('#r-blank'), k = $('#r-block');
+  b.textContent = privacy.blank ? 'Screen blanked ✓' : 'Blank screen';
+  k.textContent = privacy.block ? 'Input locked ✓' : 'Lock input';
+  b.classList.toggle('primary', privacy.blank);
+  k.classList.toggle('primary', privacy.block);
+}
+$('#r-blank').addEventListener('click', () => { send(`blank ${privacy.blank ? 0 : 1}`); canvas.focus(); });
+$('#r-block').addEventListener('click', () => { send(`block ${privacy.block ? 0 : 1}`); canvas.focus(); });
 
 async function start() {
   if (!agentId) { setStatus('error', 'bad', 'No device specified.'); return; }
@@ -96,6 +109,10 @@ function connect({ session, token }) {
         connected = false;
         setStatus('ended', 'bad', m.message || 'Session ended.');
       }
+    } else if (m.t === 'privacy') {
+      privacy.blank = !!m.blank; privacy.block = !!m.block;
+      showPrivacy();
+      if (m.error) alert(m.error);
     } else if (m.t === 'info') {
       canvas.width = m.w;
       canvas.height = m.h;

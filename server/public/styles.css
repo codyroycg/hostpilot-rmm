@@ -668,3 +668,27 @@ button.tile:hover, .tile.sel { border-color: var(--accent); }
 .nd-msg { padding: 40px 20px; text-align: center; color: var(--nd-muted); }
 @media (max-width: 1250px) { .nd-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } .nd-span2 { grid-column: span 3; } }
 @media (max-width: 700px) { .nd-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .nd-span2 { grid-column: span 2; } .nd-tile .big { font-size: 36px; } }
+
+/* ---------- location map (OpenStreetMap tiles) ---------- */
+.osm { position: relative; overflow: hidden; background: #aad3df; cursor: grab; touch-action: none; user-select: none; }
+.osm.dragging { cursor: grabbing; }
+.osm-tiles { position: absolute; inset: 0; }
+.osm-tiles img { position: absolute; width: 256px; height: 256px; max-width: none; pointer-events: none; }
+.osm-over { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.osm-over [data-map-id] { pointer-events: auto; cursor: pointer; }
+.osm-track { fill: none; stroke: var(--accent, #3b82f6); stroke-width: 3.5; stroke-linejoin: round; stroke-linecap: round; opacity: .85; }
+.osm-acc { fill: color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent); stroke: color-mix(in srgb, var(--accent, #3b82f6) 55%, transparent); stroke-width: 1; }
+.osm-acc.approx { fill: color-mix(in srgb, var(--warn) 14%, transparent); stroke: color-mix(in srgb, var(--warn) 60%, transparent); stroke-dasharray: 4 3; }
+.osm-pt { fill: var(--accent, #3b82f6); stroke: #fff; stroke-width: 2.5; }
+.osm-pt.old { fill: #fff; stroke: var(--accent, #3b82f6); stroke-width: 1.5; }
+.osm-pt.approx { fill: var(--warn); }
+.osm-pt.now { animation: osm-pulse 2s ease-in-out infinite; }
+@keyframes osm-pulse { 50% { stroke-width: 6; stroke-opacity: .6; } }
+.osm-label { font: 600 12px/1 var(--font, system-ui); fill: #111; paint-order: stroke; stroke: #fff; stroke-width: 3px; }
+.osm-zoom { position: absolute; top: 10px; left: 10px; display: flex; flex-direction: column; box-shadow: 0 1px 4px rgba(0,0,0,.3); border-radius: 6px; overflow: hidden; }
+.osm-zoom button { width: 32px; height: 32px; border: 0; background: #fff; color: #222; font-size: 18px; cursor: pointer; }
+.osm-zoom button + button { border-top: 1px solid #ddd; }
+.osm-zoom button:hover { background: #f1f1f1; }
+.osm-attr { position: absolute; right: 0; bottom: 0; padding: 2px 6px; font-size: 11px; background: rgba(255,255,255,.8); color: #333; }
+.osm-attr a { color: #0b63c7; }
+@media (max-width: 900px) { #gps-map { height: 380px !important; } }

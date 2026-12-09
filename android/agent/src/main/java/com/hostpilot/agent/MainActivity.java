@@ -193,6 +193,42 @@ public class MainActivity extends Activity {
         });
         card.addView(now);
 
+        // privacy mode: the server refuses remote control for technicians (admins can still connect, and say so)
+        LinearLayout priv = card();
+        root.addView(priv);
+        final boolean privOn = Prefs.privacy(this);
+        TextView ptitle = text(privOn ? "Privacy mode is on" : "Privacy mode", 16, privOn ? R.color.warn : R.color.text);
+        ptitle.setTypeface(Typeface.DEFAULT_BOLD);
+        priv.addView(ptitle);
+        priv.addView(text(privOn ? "IT support can't view or control this device. An administrator can still connect in an emergency, and you'll get a message when they do."
+                : "Turn this on to stop IT support from viewing or controlling this device's screen.", 13, R.color.muted));
+        final Button pb = button(privOn ? "Turn privacy mode off" : "Turn privacy mode on", !privOn);
+        pb.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                pb.setEnabled(false);
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        String err = null;
+                        try {
+                            JSONObject r = Net.call(MainActivity.this, "POST", "/api/agent/privacy",
+                                    new JSONObject().put("on", !privOn).put("author", "phone user"), 20000);
+                            Prefs.setPrivacy(MainActivity.this, r.optBoolean("privacy", !privOn));
+                        } catch (Exception e) {
+                            err = e.getMessage() == null ? e.toString() : e.getMessage();
+                        }
+                        final String fe = err;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (fe != null) android.widget.Toast.makeText(MainActivity.this, "Couldn't change privacy mode: " + fe, android.widget.Toast.LENGTH_LONG).show();
+                                render();
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+        priv.addView(pb);
+
         if (Prefs.offeredVersion(this) > BuildConfig.VERSION_CODE) {
             LinearLayout up = card();
             root.addView(up);
@@ -228,7 +264,7 @@ public class MainActivity extends Activity {
             });
         }
         final boolean loc = Inventory.granted(this, Manifest.permission.ACCESS_FINE_LOCATION) || Inventory.granted(this, Manifest.permission.ACCESS_COARSE_LOCATION);
-        perm(perms, "Location", "Only read when your IT team asks where the device is (Locate).", loc, new Runnable() {
+        perm(perms, "Location", "Only read when your IT team asks where the device is (Locate), or while they have its live map open.", loc, new Runnable() {
             @Override public void run() {
                 requestPermissions(new String[] { Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION }, REQ_LOCATION);
             }

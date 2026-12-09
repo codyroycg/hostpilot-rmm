@@ -18,6 +18,13 @@ final class Prefs {
 
     static int interval(Context c) { return get(c).getInt("interval", 60); }
 
+    /** Privacy mode as the server last reported it (the server enforces it). */
+    static boolean privacy(Context c) { return get(c).getBoolean("privacy", false); }
+    static void setPrivacy(Context c, boolean on) { get(c).edit().putBoolean("privacy", on).apply(); }
+
+    /** The server moved (Settings → Server address on the server): keeps the credentials, changes the address. */
+    static void setServer(Context c, String server) { get(c).edit().putString("server", server).commit(); }
+
     static void saveEnrollment(Context c, String server, String id, String secret, int interval) {
         get(c).edit().putString("server", server).putString("agent_id", id).putString("secret", secret)
                 .putInt("interval", interval).putLong("enrolled_at", System.currentTimeMillis())

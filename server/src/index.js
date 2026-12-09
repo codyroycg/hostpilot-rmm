@@ -30,7 +30,7 @@ const SECURITY_HEADERS = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
 };
-const csp = (host) => `default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; `
+const csp = (host) => `default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline'; `
   + `connect-src 'self' ws://${host} wss://${host}; frame-ancestors 'none'`;
 
 function serveStatic(req, res, pathname) {

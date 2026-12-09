@@ -80,6 +80,8 @@ final class Net {
             if (agentId != null && !agentId.isEmpty()) {
                 h.setRequestProperty("X-Agent-Id", agentId);
                 h.setRequestProperty("X-Agent-Secret", secret);
+                // the address this agent uses (Settings → Server address shows who still uses an old one)
+                if (server != null) h.setRequestProperty("X-Agent-Server", server);
             }
             if (body != null) {
                 byte[] b = body.toString().getBytes(StandardCharsets.UTF_8);

@@ -1,5 +1,5 @@
 # HostPilot task: USB devices, connected now (sysfs) or seen before (kernel log history)
-# Output: U\tconnected 0|1\tname\tmanufacturer\tclass\tvid\tpid\tserial\thub 0|1\tlast_arrival_unix\tlast_removal_unix\tinstance_id
+# Output: U\tconnected 0|1\tname\tmanufacturer\tclass\tvid\tpid\tserial\thub 0|1\tlast_arrival_unix\tlast_removal_unix\tinstance_id\tdisabled 0|1
 #__ARGS__
 clean() { printf '%s' "$1" | tr '\t\r\n' '   ' | sed 's/^ *//;s/ *$//'; }
 rd() { cat "$1" 2>/dev/null | head -n 1; }
@@ -22,7 +22,8 @@ for d in /sys/bus/usb/devices/*; do
     case "$ic" in 01) cname=Audio ;; 02) cname=Communications ;; 03) cname=HID ;; 06) cname=Image ;; 07) cname=Printer ;; 08) cname="Mass storage" ;; 0e) cname=Video ;; e0) cname=Wireless ;; *) cname="" ;; esac
   fi
   seen="$seen$vid:$pid:$serial "
-  printf 'U\t1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t\t%s\n' "$(clean "$name")" "$(clean "$mfr")" "$cname" "$vid" "$pid" "$(clean "$serial")" "$hub" "usb/${d##*/}"
+  off=0; [ "$(rd "$d/authorized")" = 0 ] && off=1   # disconnected from HostPilot (or by policy)
+  printf 'U\t1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t\t%s\t%s\n' "$(clean "$name")" "$(clean "$mfr")" "$cname" "$vid" "$pid" "$(clean "$serial")" "$hub" "usb/${d##*/}" "$off"
 done
 
 # previously connected devices: "New USB device found" messages in the kernel log (all boots kept by journald, or kern.log)

@@ -121,6 +121,8 @@ const APPLIANCE_PLATFORMS = ['pfsense', 'busybox'];
 const isAppliance = (a) => APPLIANCE_PLATFORMS.includes(a.platform);
 const osCell = (a) => `<span class="os">${ICONS[a.platform] || ''}${esc(a.os_name || a.platform || '')}</span>`;
 const statusDot = (a) => `<span class="dot ${a.maintenance ? 'maint' : a.online ? 'on' : 'off'}" title="${a.maintenance ? 'Maintenance mode' : a.online ? 'Online' : 'Offline'}"></span>`;
+/** The internet provider of the device's current public IP (the server looks it up), or ''. */
+const ispOf = (a) => (a.isp && a.isp_ip === a.public_ip ? a.isp : '');
 const badge = (s, cls = s) => `<span class="badge ${esc(cls)}">${esc(s)}</span>`;
 const SHELLS_FOR = { windows: ['powershell', 'cmd', 'python'], linux: ['bash', 'sh', 'python'], macos: ['bash', 'zsh', 'sh', 'python'], pfsense: ['sh'], busybox: ['sh'] };
 // shell -> platforms that can run it
@@ -242,7 +244,7 @@ function chart(rows, series, { hours = 24, rate = false } = {}) {
 
 // ---------------- layout & routing ----------------
 const NAV = [
-  ['#/', 'Dashboard'], ['#/devices', 'Devices'], ['#/clients', 'Clients'], ['#/contacts', 'Contacts'], ['#/tickets', 'Tickets', 'tickets'], ['#/alerts', 'Alerts', 'alerts'], ['#/messages', 'Messages', 'chat'],
+  ['#/', 'Dashboard'], ['#/devices', 'Devices'], ['#/map', 'Map'], ['#/clients', 'Clients'], ['#/contacts', 'Contacts'], ['#/tickets', 'Tickets', 'tickets'], ['#/alerts', 'Alerts', 'alerts'], ['#/messages', 'Messages', 'chat'],
   null, ['#/patching', 'Patch manager'], ['#/monitors', 'Monitors'], ['#/roles', 'Role monitoring'], ['#/policies', 'Policies'], ['#/scripts', 'Scripts'], ['#/automation', 'Automation'], ['#/jobs', 'Job history'], ['#/software', 'Software'], ['#/network', 'Network'],
   null, ['#/docs', 'Documentation'], ['#/warranty', 'Warranty'], ['#/reports', 'Reports'], ['#/settings', 'Settings'],
 ];
@@ -294,6 +296,7 @@ async function updateAlertBadge() {
 const ROUTES = [
   [/^#?\/?$/, pageDashboard, 'Dashboard'],
   [/^#\/devices$/, pageDevices, 'Devices'],
+  [/^#\/map$/, pageMap, 'Map'],
   [/^#\/devices\/([^/]+)(?:\/(\w+))?$/, pageDevice, 'Device'],
   [/^#\/clients$/, pageClients, 'Clients'],
   [/^#\/clients\/(\d+)$/, pageClient, 'Client'],
@@ -1746,7 +1749,7 @@ async function pageDevice(view, id, tab = 'overview') {
   if (a.platform === 'android') return pageAndroid(view, a, tab);
   // pfSense / BusyBox run the small POSIX agent: inventory, monitoring, sh scripts and restart, but no file browser, terminal or task manager
   const tabs = isAppliance(a) ? [['overview', 'Overview'], ['network', 'Network'], ['terminal', 'Run command'], ['software', 'Packages'], ['history', 'History'], ['jobs', 'Script history'],
-    ['alerts', 'Alerts'], ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']] : [['overview', 'Overview'], ['network', 'Network'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
+    ['alerts', 'Alerts'], ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']] : [['overview', 'Overview'], ['network', 'Network'], ...(can('tech') ? [['location', 'Location']] : []), ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
     ['updates', 'Updates'], ['software', 'Software'], ['users', 'Users'], ['hardware', 'Hardware'], ['firewall', 'Firewall'], ['compliance', 'Compliance'],
     ...(win || a.platform === 'linux' ? [['chat', 'Chat']] : []), ...(win ? [['screenshots', 'Screenshots']] : []), ['history', 'History'], ['jobs', 'Script history'], ['alerts', 'Alerts'],
     ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']].filter(([k]) => k !== 'files' || allowed('files'));
@@ -1755,7 +1758,7 @@ async function pageDevice(view, id, tab = 'overview') {
   view.innerHTML = `
     <div class="page-head"><div>
       <h1>${statusDot(a)}${esc(a.hostname)} <span class="obj-id">${esc(a.id)}</span></h1>
-      <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}</div></div>
+      <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}${privacyBadge(a)}</div></div>
       <div class="row">${can('tech') && win && allowed('remote') ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener">Remote control</a>${allowed('terminal') ? term('powershell', 'PowerShell') + term('cmd', 'Command Prompt') : ''}` : ''}
       ${can('tech') && !win && !isAppliance(a) && allowed('terminal') ? `<a class="btn primary" href="/terminal.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener">Terminal</a>` : ''}
       ${can('tech') && isAppliance(a) ? `<a class="btn primary" href="#/devices/${a.id}/terminal">Run command</a>` : ''}
@@ -1771,9 +1774,193 @@ async function pageDevice(view, id, tab = 'overview') {
   const fn = {
     overview: devOverview, network: devNetwork, terminal: devTerminal, files: devFiles, updates: devUpdates, software: devSoftware, users: devUsers,
     hardware: devHardware, firewall: devFirewall, tasks: devTaskManager, connections: devConnections, registry: devRegistry, compliance: devCompliance, chat: devChat,
-    jobs: devJobs, alerts: devAlerts, settings: devSettings, history: devHistory, screenshots: devScreenshots, tickets: devTickets, docs: devDocs,
+    jobs: devJobs, alerts: devAlerts, settings: devSettings, history: devHistory, screenshots: devScreenshots, tickets: devTickets, docs: devDocs, location: devLocation,
   }[tab] || devOverview;
   await fn(el, a);
+}
+
+/** Header badge: the device's user turned on privacy mode from the tray icon / agent app. */
+const privacyBadge = (a) => (a.privacy_mode
+  ? ` · <span class="badge warn" title="The user blocked remote control, screenshots, the terminal and live location from the tray icon${a.privacy_by ? ` (${esc(a.privacy_by)}${a.privacy_at ? `, ${esc(fmtAgo(a.privacy_at))}` : ''})` : ''}. ${isAdmin() ? 'As an admin you can still connect: the user is told when you do.' : 'Only an admin can override it.'}">🔒 privacy mode</span>`
+  : '');
+
+// ---------------- live location map ----------------
+// A small OpenStreetMap viewer (no library): tiles, drag to pan, wheel / buttons to zoom, a track line and markers.
+const MAP_TILE = 'https://tile.openstreetmap.org';
+const mapProj = (lat, lon, z) => {
+  const s = 256 * 2 ** z, r = Math.sin((Math.max(-85.05, Math.min(85.05, lat)) * Math.PI) / 180);
+  return [((lon + 180) / 360) * s, (0.5 - Math.log((1 + r) / (1 - r)) / (4 * Math.PI)) * s];
+};
+const mapUnproj = (x, y, z) => {
+  const s = 256 * 2 ** z, n = Math.PI - (2 * Math.PI * y) / s;
+  return [(180 / Math.PI) * Math.atan(Math.sinh(n)), (x / s) * 360 - 180];
+};
+function osmMap(box, { center = [20, 0], zoom = 2 } = {}) {
+  box.classList.add('osm');
+  box.innerHTML = `<div class="osm-tiles"></div><svg class="osm-over"></svg>
+    <div class="osm-zoom"><button type="button" data-z="1" title="Zoom in">+</button><button type="button" data-z="-1" title="Zoom out">−</button></div>
+    <div class="osm-attr">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors</div>`;
+  const tiles = $('.osm-tiles', box), svg = $('.osm-over', box);
+  const m = { lat: center[0], lon: center[1], z: zoom, layers: { track: [], points: [] }, onMove: null };
+  const size = () => [box.clientWidth || 600, box.clientHeight || 400];
+  const origin = () => { const [w, h] = size(); const [cx, cy] = mapProj(m.lat, m.lon, m.z); return [cx - w / 2, cy - h / 2]; };
+  m.px = (lat, lon) => { const [ox, oy] = origin(); const [x, y] = mapProj(lat, lon, m.z); return [x - ox, y - oy]; };
+  // metres per pixel at a latitude (for accuracy circles)
+  m.mpp = (lat) => (156543.03 * Math.cos((lat * Math.PI) / 180)) / 2 ** m.z;
+  m.draw = () => {
+    const [w, h] = size(), [ox, oy] = origin(), n = 2 ** m.z;
+    const html = [];
+    for (let ty = Math.floor(oy / 256); ty * 256 < oy + h; ty++) {
+      if (ty < 0 || ty >= n) continue;
+      for (let tx = Math.floor(ox / 256); tx * 256 < ox + w; tx++) {
+        const wx = ((tx % n) + n) % n;
+        html.push(`<img src="${MAP_TILE}/${m.z}/${wx}/${ty}.png" style="left:${Math.round(tx * 256 - ox)}px;top:${Math.round(ty * 256 - oy)}px" alt="" draggable="false" loading="lazy" referrerpolicy="strict-origin-when-cross-origin">`);
+      }
+    }
+    tiles.innerHTML = html.join('');
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    const track = m.layers.track.map(([la, lo]) => m.px(la, lo).map((v) => v.toFixed(1)).join(',')).join(' ');
+    svg.innerHTML = (m.layers.track.length > 1 ? `<polyline class="osm-track" points="${track}"/>` : '')
+      + m.layers.points.map((p) => {
+        const [x, y] = m.px(p.lat, p.lon), r = Math.min(2000, (p.acc || 0) / m.mpp(p.lat));
+        return `${r > 6 ? `<circle class="osm-acc ${p.cls || ''}" cx="${x}" cy="${y}" r="${r.toFixed(1)}"/>` : ''}<circle class="osm-pt ${p.cls || ''}" cx="${x}" cy="${y}" r="${p.r || 7}"${p.id ? ` data-map-id="${esc(p.id)}"` : ''}><title>${esc(p.title || '')}</title></circle>
+          ${p.label ? `<text class="osm-label" x="${x + 10}" y="${y + 4}">${esc(p.label)}</text>` : ''}`;
+      }).join('');
+  };
+  m.setView = (lat, lon, z = m.z) => { m.lat = lat; m.lon = lon; m.z = Math.max(1, Math.min(19, Math.round(z))); m.draw(); };
+  /** Zooms to show all [lat, lon] points (with a margin). */
+  m.fit = (pts, maxZ = 16) => {
+    if (!pts.length) return;
+    const [w, h] = size();
+    let z = maxZ;
+    for (; z > 1; z--) {
+      const xy = pts.map(([la, lo]) => mapProj(la, lo, z));
+      const xs = xy.map((p) => p[0]), ys = xy.map((p) => p[1]);
+      if (Math.max(...xs) - Math.min(...xs) < w - 80 && Math.max(...ys) - Math.min(...ys) < h - 80) break;
+    }
+    const xy = pts.map(([la, lo]) => mapProj(la, lo, z));
+    const cx = (Math.min(...xy.map((p) => p[0])) + Math.max(...xy.map((p) => p[0]))) / 2, cy = (Math.min(...xy.map((p) => p[1])) + Math.max(...xy.map((p) => p[1]))) / 2;
+    const [lat, lon] = mapUnproj(cx, cy, z);
+    m.setView(lat, lon, z);
+  };
+  const zoomAt = (dz, px, py) => {
+    const [w, h] = size(), [ox, oy] = origin();
+    const [la, lo] = mapUnproj(ox + (px ?? w / 2), oy + (py ?? h / 2), m.z);
+    const nz = Math.max(1, Math.min(19, m.z + dz));
+    if (nz === m.z) return;
+    // keep the point under the cursor in place
+    const [x, y] = mapProj(la, lo, nz);
+    const [lat, lon] = mapUnproj(x - (px ?? w / 2) + w / 2, y - (py ?? h / 2) + h / 2, nz);
+    m.setView(lat, lon, nz);
+    m.onMove?.();
+  };
+  box.addEventListener('click', (e) => { const b = e.target.closest('[data-z]'); if (b) zoomAt(Number(b.dataset.z)); });
+  box.addEventListener('wheel', (e) => { e.preventDefault(); const r = box.getBoundingClientRect(); zoomAt(e.deltaY < 0 ? 1 : -1, e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+  let drag = null;
+  box.addEventListener('pointerdown', (e) => { if (e.target.closest('button,a,[data-map-id]')) return; drag = { x: e.clientX, y: e.clientY, c: mapProj(m.lat, m.lon, m.z) }; box.setPointerCapture(e.pointerId); box.classList.add('dragging'); });
+  box.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const [lat, lon] = mapUnproj(drag.c[0] - (e.clientX - drag.x), drag.c[1] - (e.clientY - drag.y), m.z);
+    m.lat = lat; m.lon = ((lon + 540) % 360) - 180; m.draw();
+  });
+  const end = () => { if (drag) { drag = null; box.classList.remove('dragging'); m.onMove?.(); } };
+  box.addEventListener('pointerup', end);
+  box.addEventListener('pointercancel', end);
+  new ResizeObserver(() => m.draw()).observe(box);
+  m.draw();
+  return m;
+}
+
+/** Fleet map: every device's newest position (GPS, or approximate from its public IP). */
+async function pageMap(view) {
+  view.innerHTML = `<div class="page-head"><div><h1>Map</h1><div class="muted small" style="margin-top:4px">Newest known position of each device. Solid dots: GPS / location service; orange dashed: approximate, from the public IP address. Open a device's Location tab for live tracking.</div></div>
+    <div class="row"><input type="search" id="map-q" placeholder="Filter devices…" style="width:220px"><button class="btn" id="map-fit">Show all</button></div></div>
+    <div class="grid" style="grid-template-columns:minmax(0,1fr) 300px;gap:12px;align-items:start">
+      <div class="card flush"><div id="fleet-map" style="height:calc(100vh - 210px);min-height:420px"></div></div>
+      <div class="card flush" style="max-height:calc(100vh - 210px);overflow:auto"><table class="table"><tbody id="map-list"><tr><td class="muted">Loading…</td></tr></tbody></table></div></div>`;
+  const map = can('tech') ? osmMap($('#fleet-map'), { center: [30, 0], zoom: 2 }) : null;
+  if (!map) { $('#fleet-map').innerHTML = '<div class="empty">Technicians and admins only.</div>'; return; }
+  let rows = [], firstFit = true;
+  const shown = () => { const q = $('#map-q').value.trim().toLowerCase(); return rows.filter((r) => !q || r.hostname.toLowerCase().includes(q)); };
+  const render = () => {
+    const list = shown();
+    map.layers.track = [];
+    map.layers.points = list.map((r) => ({ id: r.id, lat: r.lat, lon: r.lon, acc: r.approx ? 0 : r.acc, cls: r.approx ? 'approx' : 'now', label: r.hostname,
+      title: `${r.hostname} · ${r.approx ? 'approximate (public IP)' : `${GPS_SRC[r.source] || r.source} · ${fmtAgo(r.ts)}`}` }));
+    if (firstFit && list.length) { map.fit(list.map((r) => [r.lat, r.lon]), 14); firstFit = false; } else map.draw();
+    $('#map-list').innerHTML = list.length ? list.map((r) => `<tr><td><a href="#/devices/${r.id}/location"><strong>${esc(r.hostname)}</strong></a>
+      <div class="small muted">${r.approx ? 'Approximate (public IP)' : `${esc(GPS_SRC[r.source] || r.source || '')} · ${fmtAgo(r.ts)}`}</div></td>
+      <td style="text-align:right"><button class="btn sm" data-map-go="${esc(r.id)}">Show</button></td></tr>`).join('')
+      : '<tr><td class="muted">No device has a known location yet. Phones report one with Locate or while their Location tab is open; other devices get an approximate one from their public IP.</td></tr>';
+  };
+  const load = async () => { if (!$('#fleet-map')) return; rows = await api('GET', '/api/locations'); render(); };
+  $('#map-q').addEventListener('input', () => { firstFit = true; render(); });
+  $('#map-fit').addEventListener('click', () => { const l = shown(); if (l.length) map.fit(l.map((r) => [r.lat, r.lon]), 14); });
+  $('#map-list').addEventListener('click', (e) => { const b = e.target.closest('[data-map-go]'); if (!b) return; const r = rows.find((x) => x.id === b.dataset.mapGo); if (r) map.setView(r.lat, r.lon, r.approx ? 11 : 16); });
+  $('#fleet-map').addEventListener('click', (e) => { const p = e.target.closest('[data-map-id]'); if (p) location.hash = `#/devices/${p.dataset.mapId}/location`; });
+  await load();
+  every(30000, load);
+}
+
+const GPS_RANGES = [['live', 'Live (since opened)'], ['1h', 'Last hour'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days']];
+const GPS_SRC = { gps: 'GPS', network: 'Wi-Fi / cell network', fused: 'Combined (GPS + network)', windows: 'Windows location service', android: 'Phone', ip: 'Public IP (approximate)' };
+async function devLocation(el, a) {
+  const live = a.platform === 'android' || a.platform === 'windows';
+  let range = localStorage.getItem('hp-gps-range') || '24h', follow = true, data = null;
+  const opened = Date.now();
+  el.innerHTML = `<div class="card" style="margin-bottom:12px"><div class="row" style="justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div><strong>Location</strong> <span id="gps-state" class="small"></span>
+        <div class="small muted" id="gps-sub">${live ? `While this tab is open, the device reports its position every ${'…'} seconds.` : 'This device has no location service HostPilot can read: the map shows the approximate place of its public IP address.'}</div></div>
+      <div class="row"><select id="gps-range" style="width:auto">${GPS_RANGES.map(([k, l]) => `<option value="${k}" ${k === range ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <label class="check small"><input type="checkbox" id="gps-follow" checked> Follow</label>
+        <button class="btn sm" id="gps-fit">Show all</button></div></div></div>
+    <div class="grid" style="grid-template-columns:minmax(0,1fr) 280px;gap:12px;align-items:start">
+      <div class="card flush"><div id="gps-map" style="height:520px"></div></div>
+      <div class="card"><h3>Latest position</h3><dl class="kv" id="gps-last"><dd class="muted">Loading…</dd></dl>
+        <div class="row" id="gps-links" style="margin-top:8px"></div></div></div>`;
+  const map = osmMap($('#gps-map', el), { center: [30, 0], zoom: 2 });
+  map.onMove = () => { if ($('#gps-follow', el).checked) $('#gps-follow', el).checked = false; follow = false; };
+  const sinceFor = () => ({ live: opened, '1h': Date.now() - 3600e3, '24h': Date.now() - 86400e3, '7d': Date.now() - 7 * 86400e3, '30d': Date.now() - 30 * 86400e3 }[range] || Date.now() - 86400e3);
+  let first = true;
+  const draw = async () => {
+    if (!$('#gps-map')) return;
+    data = await api('GET', `/api/agents/${a.id}/gps?since=${Math.round(sinceFor())}&live=${live ? 1 : 0}`);
+    const pts = data.points, last = data.last;
+    const fallback = !last && a.mobile?.location?.lat != null ? { ...a.mobile.location, source: a.mobile.location.provider || 'android' } : null;
+    const cur = last || fallback || (data.ip ? { lat: data.ip.lat, lon: data.ip.lon, acc: 5000, source: 'ip' } : null);
+    map.layers.track = pts.map((p) => [p.lat, p.lon]);
+    map.layers.points = [
+      ...pts.slice(0, -1).filter((_, i, arr) => arr.length < 300 || i % Math.ceil(arr.length / 300) === 0).map((p) => ({ lat: p.lat, lon: p.lon, r: 3, cls: 'old', title: `${fmtDate(p.ts)} · within ${Math.round(p.acc || 0)} m` })),
+      ...(cur ? [{ lat: cur.lat, lon: cur.lon, acc: cur.acc, cls: cur.source === 'ip' ? 'approx' : 'now', title: cur.source === 'ip' ? 'Approximate (public IP)' : `${a.hostname}: ${fmtDate(cur.ts)}`, label: a.hostname }] : []),
+    ];
+    if (cur && (first || follow)) {
+      if (first && map.layers.track.length > 1) map.fit(map.layers.track);
+      else map.setView(cur.lat, cur.lon, first ? (cur.source === 'ip' ? 11 : 16) : map.z);
+    } else map.draw();
+    if (cur) first = false; // zoom in on the first position, even when it arrives later
+    const st = $('#gps-state', el);
+    const fresh = last && Date.now() - last.ts < Math.max(90e3, data.interval * 3000);
+    st.innerHTML = !live ? badge('approximate', 'info') : data.live ? (fresh ? badge('● live', 'ok') : badge(data.status || 'waiting for a position', 'warn')) : badge('not tracking');
+    $('#gps-sub', el).textContent = live
+      ? `While this tab is open, the device reports its position about every ${data.interval} s${a.platform === 'android' ? ' (a sleeping phone may report less often)' : ''}. ${a.online ? '' : 'The device is offline: showing the last known positions.'}`
+      : 'This device has no location service HostPilot can read: the map shows the approximate place of its public IP address.';
+    const kv = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : '');
+    $('#gps-last', el).innerHTML = cur ? kv('Position', `<span class="mono">${cur.lat.toFixed(6)}, ${cur.lon.toFixed(6)}</span>`)
+      + kv('Accuracy', cur.acc != null ? `within ${Math.round(cur.acc).toLocaleString()} m` : '')
+      + kv('When', cur.ts ? `${fmtDate(cur.ts)} <span class="muted">(${fmtAgo(cur.ts)})</span>` : '')
+      + kv('Speed', cur.speed != null && cur.speed > 0.5 ? `${(cur.speed * 3.6).toFixed(0)} km/h` : '')
+      + kv('Source', esc(GPS_SRC[cur.source] || cur.source || ''))
+      + kv('Place', cur.source === 'ip' && data.ip?.place ? esc(data.ip.place) : '')
+      + kv('Points', pts.length ? `${pts.length} in this range` : '')
+      : `<dd class="muted">${live ? (data.status || 'No position yet. Waiting for the device…') : 'No location known for this device.'}</dd>`;
+    $('#gps-links', el).innerHTML = cur ? `<a class="btn sm" href="https://www.openstreetmap.org/?mlat=${cur.lat}&mlon=${cur.lon}#map=17/${cur.lat}/${cur.lon}" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>
+      <a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${cur.lat},${cur.lon}`)}" target="_blank" rel="noopener noreferrer">Google Maps</a>` : '';
+  };
+  $('#gps-range', el).addEventListener('change', guard(async (e) => { range = e.target.value; localStorage.setItem('hp-gps-range', range); first = true; await draw(); }));
+  $('#gps-follow', el).addEventListener('change', (e) => { follow = e.target.checked; if (follow) draw(); });
+  $('#gps-fit', el).addEventListener('click', () => { if (map.layers.track.length > 1) map.fit(map.layers.track); else if (map.layers.points.length) { const p = map.layers.points.at(-1); map.setView(p.lat, p.lon, 15); } });
+  await draw().catch((err) => { $('#gps-last', el).innerHTML = `<dd style="color:var(--bad)">${esc(err.message)}</dd>`; });
+  every(live ? 5000 : 60000, () => draw().catch(() => {}));
 }
 
 // ---------------- Android phones & tablets ----------------
@@ -1781,18 +1968,18 @@ async function pageDevice(view, id, tab = 'overview') {
 // inventory, battery, security posture and installed apps.
 async function pageAndroid(view, a, tab) {
   const tech = can('tech');
-  const tabs = [['overview', 'Overview'], ['software', 'Apps'], ['history', 'History'], ['jobs', 'Command history'], ['alerts', 'Alerts'],
+  const tabs = [['overview', 'Overview'], ...(tech ? [['location', 'Location']] : []), ['software', 'Apps'], ['history', 'History'], ['jobs', 'Command history'], ['alerts', 'Alerts'],
     ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']];
   const cmd = (k, label, title) => `<button class="btn" data-action="android-cmd" data-cmd="${k}" data-id="${a.id}" title="${esc(title)}">${label}</button>`;
   view.innerHTML = `
     <div class="page-head"><div>
       <h1>${statusDot(a)}${esc(a.hostname)} <span class="obj-id">${esc(a.id)}</span></h1>
-      <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}</div></div>
+      <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}${privacyBadge(a)}</div></div>
       <div class="row">${tech ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener" title="See and control the screen (needs Remote control turned on in the app on the phone)">Remote control</a>${cmd('unlock', '🔓 Unlock', 'Wake the screen and unlock it, typing the PIN if you give it')}${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
     ${a.online ? '' : `<div class="card small" style="margin-bottom:12px;border-color:var(--warn)">The device hasn't checked in for ${fmtAgo(a.last_seen).replace(/ ago$/, '')}. Commands wait and run when it's back online. If it stays offline while the phone is on, check that the HostPilot Agent app is allowed to use the battery without restrictions.</div>`}
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
-  const fn = { overview: androidOverview, software: devSoftware, history: devHistory, jobs: devJobs, alerts: devAlerts, tickets: devTickets, docs: devDocs, settings: devSettings }[tab] || androidOverview;
+  const fn = { overview: androidOverview, location: devLocation, software: devSoftware, history: devHistory, jobs: devJobs, alerts: devAlerts, tickets: devTickets, docs: devDocs, settings: devSettings }[tab] || androidOverview;
   await fn($('#tab'), a);
 }
 
@@ -1823,7 +2010,7 @@ async function androidOverview(el, a) {
     </dl></div>
     <div class="card"><h3>Network & agent</h3><dl class="kv">
       ${kv('Connection', esc(m.connection))}${kv('Carrier', esc(m.carrier || m.sim))}
-      ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}
+      ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}${kv('Internet provider', ispOf(a) ? esc(ispOf(a)) : '')}
       ${kv('Started', a.boot_time ? `${fmtDate(a.boot_time)} <span class="muted">(up ${fmtDur(Date.now() - a.boot_time)})</span>` : '')}
       ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}${kv('Added by', a.added_by_name ? esc(a.added_by_name) : '<span class="muted">an admin (before tracking)</span>')}
       ${kv('Agent version', `<span class="mono">${esc(a.agent_version)}</span>${a.update_pending ? ' ' + badge('update available', 'info') : ''}`)}
@@ -1943,7 +2130,7 @@ async function devOverview(el, a) {
       ${a.parent_id ? kv('Depends on', `<a href="#/devices/${a.parent_id}">${esc(a.parent_name || 'parent device')}</a>`) : ''}
     </dl></div>
     <div class="card"><h3>Network & agent</h3><dl class="kv">
-      ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}
+      ${kv('Local IPs', (a.ip_addrs || []).map((i) => `<span class="mono">${esc(i)}</span>`).join('<br>'))}${kv('Public IP', `<span class="mono">${esc(a.public_ip)}</span>`)}${kv('Internet provider', ispOf(a) ? esc(ispOf(a)) : '')}
       ${kv('Booted', a.boot_time ? `${fmtDate(a.boot_time)} <span class="muted">(up ${fmtDur(Date.now() - a.boot_time)})</span>` : '')}
       ${kv('Last seen', `${fmtDate(a.last_seen)} <span class="muted">(${fmtAgo(a.last_seen)})</span>`)}${kv('Enrolled', fmtDate(a.enrolled_at))}${kv('Added by', a.added_by_name ? esc(a.added_by_name) : '<span class="muted">an admin (before tracking)</span>')}
       ${kv('Agent version', `<span class="mono">${esc(a.agent_version)}</span>${a.update_pending ? ' ' + badge('update pending', 'info') : ''}`)}
@@ -3020,24 +3207,58 @@ async function devHardware(el, a) {
     const rows = usb.filter((u) => (hubs || !u.hub) && (f === 'all' || (f === 'on') === u.on))
       .sort((x, y) => (y.on - x.on) || (y.arrived - x.arrived) || x.name.localeCompare(y.name));
     const n = usb.filter((u) => !u.hub);
-    body('hw-usb').innerHTML = `<div class="small muted" style="margin-bottom:8px">${n.filter((u) => u.on).length} connected · ${n.filter((u) => !u.on).length} previously connected${isWin(a) ? '' : ' (from the kernel log)'}</div>
-      <div class="table-wrap"><table class="rtable"><thead><tr><th>Status</th><th>Device</th><th>Manufacturer</th><th>Type</th><th>VID:PID</th><th>Serial</th><th>Last connected</th></tr></thead><tbody>
-      ${rows.map((u) => `<tr><td data-label="Status">${u.on ? badge('Connected', 'ok') : badge('Not connected')}</td><td data-label="Device"><strong>${esc(u.name || 'Unknown device')}</strong></td>
+    const ctl = usbCtl && can('tech');
+    const acts = (u, i) => !ctl || !u.on || !u.ctlId ? '' : u.off
+      ? `<button class="btn sm primary" data-usb="${i}" data-act="enable">Reconnect</button>`
+      : `<span class="row" style="gap:4px;flex-wrap:nowrap"><button class="btn sm" data-usb="${i}" data-act="cycle" title="Disconnect and reconnect it, like unplugging it and plugging it back in">Power-cycle</button><button class="btn sm" data-usb="${i}" data-act="disable" title="Disconnect it until you reconnect it">Disconnect</button></span>`;
+    body('hw-usb').innerHTML = `<div class="small muted" style="margin-bottom:8px">${n.filter((u) => u.on).length} connected · ${n.filter((u) => !u.on).length} previously connected${isWin(a) ? '' : ' (from the kernel log)'}${ctl ? ' · Disconnect or power-cycle a device to troubleshoot it without anyone touching the cable' : ''}</div>
+      <div class="table-wrap"><table class="rtable"><thead><tr><th>Status</th><th>Device</th><th>Manufacturer</th><th>Type</th><th>VID:PID</th><th>Serial</th><th>Last connected</th>${ctl ? '<th></th>' : ''}</tr></thead><tbody>
+      ${rows.map((u) => `<tr><td data-label="Status">${u.on && u.off ? badge('Disconnected', 'warn') : u.on ? badge('Connected', 'ok') : badge('Not connected')}</td><td data-label="Device"><strong>${esc(u.name || 'Unknown device')}</strong></td>
         <td data-label="Manufacturer">${esc(u.make) || '<span class="muted">—</span>'}</td><td data-label="Type">${esc(u.cls)}</td>
         <td data-label="VID:PID" class="mono small">${esc(u.vid)}:${esc(u.pid)}</td><td data-label="Serial" class="mono small">${esc(u.serial) || '<span class="muted">—</span>'}</td>
-        <td data-label="Last connected" class="small nowrap">${u.on ? 'now' : u.arrived ? fmtAgo(u.arrived) : '<span class="muted">unknown</span>'}</td></tr>`).join('')
-        || '<tr><td colspan="7" class="empty">No USB devices</td></tr>'}</tbody></table></div>`;
+        <td data-label="Last connected" class="small nowrap">${u.on ? 'now' : u.arrived ? fmtAgo(u.arrived) : '<span class="muted">unknown</span>'}</td>
+        ${ctl ? `<td class="nowrap">${acts(u, usb.indexOf(u))}</td>` : ''}</tr>`).join('')
+        || `<tr><td colspan="${ctl ? 8 : 7}" class="empty">No USB devices</td></tr>`}</tbody></table></div>`;
   };
+  // virtual unplug / replug: Windows (Device Manager disable/enable) and Linux (sysfs), not macOS
+  const usbCtl = ['windows', 'linux'].includes(a.platform);
   const loadUsb = async () => {
     body('hw-usb').innerHTML = '<div class="muted">Listing USB devices…</div>';
     try {
       const j = await deviceTask(a.id, 'hardware.usb');
-      usb = parseTsv(j.stdout, 'U').map(([on, name, mfr, cls, vid, pid, serial, hub, arr]) => ({
-        on: on === '1', name, make: mfr || USB_VENDORS[String(vid).toLowerCase()] || '', cls: cls === 'HIDClass' ? 'Input (HID)' : cls,
-        vid: String(vid).toLowerCase(), pid: String(pid).toLowerCase(), serial, hub: hub === '1', arrived: Number(arr) * 1000 || 0 }));
+      usb = parseTsv(j.stdout, 'U').map(([on, name, mfr, cls, vid, pid, serial, hub, arr, , id, off]) => ({
+        on: on === '1', name, make: mfr || USB_VENDORS[String(vid).toLowerCase()] || '', cls: cls === 'HIDClass' ? 'Input (HID)' : cls, rawCls: cls,
+        vid: String(vid).toLowerCase(), pid: String(pid).toLowerCase(), serial, hub: hub === '1', arrived: Number(arr) * 1000 || 0,
+        ctlId: /^(USB\\|usb\/)/.test(id || '') ? id : '', off: off === '1' }));
       drawUsb();
     } catch (err) { fail('hw-usb', err); }
   };
+  body('hw-usb').addEventListener('click', guard(async (e) => {
+    const b = e.target.closest('[data-usb]');
+    if (!b) return;
+    const u = usb[Number(b.dataset.usb)], act = b.dataset.act;
+    const name = u.name || `USB device ${u.vid}:${u.pid}`;
+    // devices whose loss could lock the technician out or stop the user working
+    const risky = u.hub ? `It's a hub: everything plugged into it is disconnected too.`
+      : /hid|input|keyboard|mouse/i.test(`${u.rawCls} ${u.name}`) ? 'If it is the keyboard or mouse, the user can\'t use it until it is reconnected.'
+        : /net|communications|wireless|ethernet|wi-?fi|lan/i.test(`${u.rawCls} ${u.name}`) ? 'If it is the network adapter this device uses, the device goes offline and you can\'t reconnect it from here. Use Power-cycle instead: it reconnects by itself.'
+          : '';
+    let seconds = 5;
+    if (act === 'cycle') {
+      const v = prompt(`Power-cycle ${name}: reconnect it after how many seconds? (1-600)`, '5');
+      if (v == null) return;
+      seconds = Math.round(Number(v));
+      if (!(seconds >= 1 && seconds <= 600)) return toast('Enter 1-600 seconds', 'bad');
+    } else if (act === 'disable' && !await confirmDialog(`Disconnect ${name}? It stays disconnected until you reconnect it here (or the computer restarts${isWin(a) ? ' — on Windows it stays disabled after a restart' : ''}). ${risky}`, { okLabel: 'Disconnect', danger: !!risky })) return;
+    if (act === 'cycle' && risky && !await confirmDialog(`Power-cycle ${name}? ${risky.replace(/ Use Power-cycle instead: it reconnects by itself\./, ' It reconnects by itself.')}`, { okLabel: 'Power-cycle' })) return;
+    b.disabled = true;
+    b.textContent = act === 'cycle' ? 'Power-cycling…' : act === 'enable' ? 'Reconnecting…' : 'Disconnecting…';
+    try {
+      const j = await deviceTask(a.id, 'hardware.usbctl', { id: u.ctlId, action: act, seconds, label: name.slice(0, 120) });
+      toast((j.stdout || '').trim().split('\n').pop() || 'Done');
+    } catch (err) { toast(err.message, 'bad'); }
+    await loadUsb();
+  }));
 
   const loadPrinters = async () => {
     body('hw-print').innerHTML = '<div class="muted">Listing printers and scanners…</div>';
@@ -3703,6 +3924,31 @@ async function pageSoftware(view) {
   $('#fs-q').focus();
 }
 
+/** Settings → Server address: which address each device's agent uses, and how moving them is going. */
+async function agentAddresses(box) {
+  if (!box) return;
+  const r = await api('GET', '/api/settings/agent-addresses');
+  if (!$('#agent-addr')) return; // left the page
+  const total = r.groups.reduce((n, g) => n + g.devices.length, 0);
+  if (!total) { box.innerHTML = ''; return; }
+  const moved = r.groups.find((g) => g.current)?.devices.length || 0;
+  const head = !r.target ? 'Addresses the devices use'
+    : r.move_agents ? `${moved} of ${total} device${total === 1 ? '' : 's'} on <span class="mono">${esc(r.target)}</span>`
+      : `${moved} of ${total} device${total === 1 ? '' : 's'} already use this address`;
+  const devLine = (d) => `<a href="#/devices/${d.id}">${statusDot({ online: d.online })}${esc(d.hostname)}</a>${d.move_error ? `<div class="small" style="color:var(--warn)" title="${esc(fmtDate(d.move_at))}">Couldn't switch ${fmtAgo(d.move_at)}: ${esc(d.move_error)}</div>` : ''}`;
+  box.innerHTML = `<h3>${head}</h3><div class="table-wrap"><table><thead><tr><th>Address</th><th class="right">Devices</th><th>Which</th></tr></thead><tbody>
+    ${r.groups.map((g) => {
+      const failed = g.devices.filter((d) => d.move_error).length;
+      const label = g.origin ? `<span class="mono">${esc(g.origin)}</span>` : '<span class="muted">not reported yet</span>';
+      const state = g.current ? badge('current', 'ok') : g.origin.startsWith('http://') ? badge('not encrypted', 'warn') : '';
+      const status = !g.current && r.move_agents && r.target && g.origin ? (failed ? badge(`${failed} couldn't switch`, 'bad') : badge('moving', 'info')) : '';
+      return `<tr><td class="nowrap">${label} ${state} ${status}</td><td class="right">${g.devices.length}</td>
+        <td>${g.devices.length > 12 && g.current ? `<span class="small muted">${g.devices.slice(0, 12).map((d) => esc(d.hostname)).join(', ')} and ${g.devices.length - 12} more</span>`
+          : `<div class="small" style="display:flex;flex-direction:column;gap:3px">${g.devices.map(devLine).join('')}</div>`}</td></tr>`;
+    }).join('')}</tbody></table></div>
+    <div class="small muted" style="margin-top:6px">Devices report their address when they next contact the server, usually within a minute. A device moves within a few minutes of being online, once it has no script running.</div>`;
+}
+
 // ---------------- settings ----------------
 const SETTINGS_TABS = [['general', 'General'], ['email', 'Email & alerts'], ['security', 'Security & sign-in'], ['fields', 'Custom fields'], ['users', 'Users'], ['audit', 'Audit log'], ['account', 'My account']];
 async function pageSettings(view, tab) {
@@ -3733,8 +3979,15 @@ async function pageSettings(view, tab) {
     ${admin ? `<form class="card" id="url-form" style="grid-column:1/-1"><h2>Server address</h2>
       <div class="field"><label>Address agents and installers use</label><input name="server_url" type="url" value="${esc(s.server_url || '')}" placeholder="${esc(location.origin)}">
         <div class="small muted">Set this to the address that works from anywhere (e.g. <span class="mono">https://rmm.yourdomain.com</span>) so download links and new installers use it,
-        whichever address you opened the console from. Empty = the address in your browser. Devices already installed keep the address they were installed with.</div></div>
-      <div class="row"><button class="btn primary">Save address</button></div></form>` : ''}
+        whichever address you opened the console from. Empty = the address in your browser.</div></div>
+      <div class="field"><label>Devices installed with another address</label><select name="move_agents" style="width:auto">
+        <option value="0" ${s.move_agents ? '' : 'selected'}>Leave them on the address they were installed with</option>
+        <option value="1" ${s.move_agents ? 'selected' : ''}>Move them to this address</option></select>
+        <div class="small muted">Use this when you switch to HTTPS or a new domain. Each device first checks that the new address reaches this server with a valid certificate, and only then switches.
+          If it can't reach it, it stays on its old address and the reason is shown below. Android phones move once their HostPilot Agent app is updated to a build that includes this feature.
+          Keep the old address working until every device has moved.</div></div>
+      <div class="row"><button class="btn primary">Save address</button></div>
+      <div id="agent-addr" style="margin-top:14px"></div></form>` : ''}
     ${admin ? `<form class="card" id="set-form" style="grid-column:1/-1"><h2>Monitoring & alerting</h2>
       <div class="form-grid">${num('cpu_threshold', 'CPU alert %', '3-check average; 0 disables')}${num('mem_threshold', 'Memory alert %')}${num('disk_threshold', 'Disk alert %')}${num('offline_minutes', 'Offline alert after (min)')}</div>
       <div class="form-grid">${num('checkin_seconds', 'Agent check-in (sec)')}${num('inventory_hours', 'Inventory refresh (hours)')}${num('update_scan_hours', 'OS update scan (hours)', '0 disables automatic scans')}${num('metric_retention_days', 'Keep metrics (days)')}${num('job_retention_days', 'Keep job output (days)')}${num('conn_retention_days', 'Keep connection log (days)')}</div>
@@ -3758,7 +4011,12 @@ async function pageSettings(view, tab) {
       <p class="small muted">Current agent versions: Windows <span class="mono">${cfg.agent_versions.windows}</span>, Linux <span class="mono">${cfg.agent_versions.linux}</span>, macOS <span class="mono">${cfg.agent_versions.macos}</span>, pfSense/BusyBox <span class="mono">${cfg.agent_versions.busybox}</span>. Agents self-update when these change.</p></form>` : ''}
   </div>`;
   saveForm('set-form');
-  saveForm('url-form');
+  if (admin) {
+    const addrs = () => agentAddresses($('#agent-addr')).catch(() => {});
+    saveForm('url-form', addrs);
+    addrs();
+    every(15000, addrs);
+  }
 }
 
 // ---- Settings → My account: password, email, two-factor sign-in ----
@@ -4366,6 +4624,7 @@ const DEV_COLS = [
   { id: 'contact', label: 'Contact', text: (a) => a.contact_name || '', cell: (a) => esc(a.contact_name || '') },
   { id: 'roles', label: 'Roles', text: (a) => (a.roles || []).map((r) => r.label).join(' '), cell: (a) => (a.roles || []).map((r) => badge(r.label, 'info')).join(' ') },
   { id: 'public_ip', label: 'Public IP', text: (a) => a.public_ip || '', cell: (a) => `<span class="mono small">${esc(a.public_ip || '')}</span>` },
+  { id: 'isp', label: 'Internet provider', text: (a) => ispOf(a), cell: (a) => esc(ispOf(a)) },
   { id: 'manufacturer', label: 'Manufacturer', text: (a) => a.manufacturer || '', cell: (a) => esc(a.manufacturer || '') },
   { id: 'model', label: 'Model', text: (a) => a.model || '', cell: (a) => esc(a.model || '') },
   { id: 'serial', label: 'Serial', text: (a) => a.serial || '', cell: (a) => `<span class="mono small">${esc(a.serial || '')}</span>` },
@@ -4478,9 +4737,11 @@ async function pageRoles(view) {
     const used = d.packs.filter((p) => p.devices.length);
     const groups = [...new Set(d.packs.map((p) => p.group))];
     view.innerHTML = `<div class="page-head"><div><h1>Role monitoring</h1>
-        <div class="small muted">Devices are checked for server roles automatically (${d.scanned} of ${d.total} scanned). Each role watches its services and alerts when one stops.</div></div>
-        <div class="row">${can('tech') ? '<button class="btn" data-r="detect">Detect roles now</button>' : ''}${can('admin') ? '<button class="btn" data-r="config">Configure monitoring</button>' : ''}</div></div>
-      ${used.length ? '' : '<div class="card" style="margin-bottom:16px">No server roles detected yet. Detection runs on Windows and Linux devices every day (Settings → Role detection), or click <strong>Detect roles now</strong>.</div>'}
+        <div class="small muted">${d.auto_hours ? `Devices are checked for server roles automatically every ${d.auto_hours} h (${d.scanned} of ${d.total} checked)` : 'Automatic role detection is <strong>off</strong>: roles change only when set by hand or with Detect roles now'}${d.manual ? `; ${d.manual} device${d.manual === 1 ? ' has' : 's have'} roles set by hand` : ''}. Each role watches its services and alerts when one stops.
+          To correct a device, open it and click <strong>Edit</strong> next to Server roles on its Overview.</div></div>
+        <div class="row">${can('admin') ? `<label class="check small" title="Check devices for server roles on a schedule"><input type="checkbox" id="r-auto" ${d.auto_hours ? 'checked' : ''}> Automatic detection</label>` : ''}
+          ${can('tech') ? '<button class="btn" data-r="detect">Detect roles now</button>' : ''}${can('admin') ? '<button class="btn" data-r="config">Configure monitoring</button>' : ''}</div></div>
+      ${used.length ? '' : `<div class="card" style="margin-bottom:16px">No server roles yet. ${d.auto_hours ? 'Detection runs on Windows and Linux devices on a schedule, or click <strong>Detect roles now</strong>.' : 'Set roles on a device (Overview → Server roles → Edit), or turn automatic detection on.'}</div>`}
       ${groups.map((g) => {
     const packs = d.packs.filter((p) => p.group === g);
     return `<h2 style="margin:18px 0 10px">${esc(g)}</h2><div class="role-grid">${packs.map((p) => `<button type="button" class="role-card ${p.devices.length ? '' : 'empty'} ${open.has(p.id) ? 'open' : ''}" data-pack="${p.id}">
@@ -4501,6 +4762,14 @@ async function pageRoles(view) {
     const b = e.target.closest('[data-r]');
     if (b?.dataset.r === 'detect') { const r = await api('POST', '/api/roles/detect', {}); toast(`Role detection queued on ${r.created} online device(s). Results appear within a few minutes.`); }
     if (b?.dataset.r === 'config') roleConfigModal(draw);
+  }), { signal: state.pageAbort.signal });
+  view.addEventListener('change', guard(async (e) => {
+    if (e.target.id !== 'r-auto') return;
+    const on = e.target.checked;
+    if (!on && !await confirmDialog('Turn off automatic role detection? Detected roles stay as they are; they only change when you set them by hand on a device or click Detect roles now.', { okLabel: 'Turn off' })) { e.target.checked = true; return; }
+    await api('PUT', '/api/roles/auto', { hours: on ? 24 : 0 });
+    toast(on ? 'Automatic role detection is on (every 24 h)' : 'Automatic role detection is off');
+    await draw();
   }), { signal: state.pageAbort.signal });
   await draw();
   every(30000, draw);
@@ -4610,6 +4879,29 @@ async function devScreenshots(el, a) {
   every(3000, async () => { if ($('.shot.pending', el)) await draw(); });
 }
 
+/** A device's server roles: detected automatically, or set by hand (detection then leaves the device alone). */
+function deviceRolesModal(a) {
+  const have = new Set((a.roles || []).map((r) => r.id));
+  const m = openModal(`Server roles · ${a.hostname}`, `<form id="dr-form">
+      <label class="check" style="margin-bottom:6px"><input type="radio" name="mode" value="auto" ${a.roles_manual ? '' : 'checked'}> <span><strong>Detect automatically</strong>
+        <div class="small muted">HostPilot checks the device's services (Role monitoring → automatic detection).</div></span></label>
+      <label class="check"><input type="radio" name="mode" value="manual" ${a.roles_manual ? 'checked' : ''}> <span><strong>Set by hand</strong>
+        <div class="small muted">Use this when detection gets it wrong. Automatic detection then skips this device.</div></span></label>
+      <div id="dr-list" class="grid cols-2" style="margin:12px 0 0 26px;gap:6px">${a.role_choices.map((r) => `<label class="check"><input type="checkbox" name="role" value="${r.id}" ${have.has(r.id) ? 'checked' : ''}> ${esc(r.label)}</label>`).join('')}</div>
+    </form>`, { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" form="dr-form">Save</button>' });
+  const sync = () => { const manual = $('input[name=mode]:checked', m).value === 'manual'; $$('#dr-list input', m).forEach((c) => { c.disabled = !manual; }); $('#dr-list', m).style.opacity = manual ? 1 : 0.5; };
+  m.addEventListener('change', sync);
+  sync();
+  $('#dr-form', m).addEventListener('submit', guard(async (e) => {
+    e.preventDefault();
+    const manual = $('input[name=mode]:checked', m).value === 'manual';
+    await api('PUT', `/api/agents/${a.id}/roles`, { roles: manual ? $$('#dr-list input:checked', m).map((c) => c.value) : null });
+    closeModal();
+    toast(manual ? 'Roles saved. Their services are monitored from the next check-in.' : 'Back to automatic detection. The device is checked again within a few minutes.');
+    router();
+  }));
+}
+
 // ---------------- device: contact, roles & patch policy card ----------------
 async function devAssignCard(a) {
   const box = $('#ov-assign');
@@ -4622,7 +4914,8 @@ async function devAssignCard(a) {
     <dt>Contact</dt><dd>${can('tech') ? `<select id="ov-contact" style="width:auto;max-width:100%"><option value="">— none —</option>${contacts.map((c) => `<option value="${c.id}" ${c.id === a.contact_id ? 'selected' : ''}>${esc(c.name)}${c.email ? ` (${esc(c.email)})` : ''}</option>`).join('')}</select>
       <button class="btn sm" data-action="new-contact" data-client="${a.client_id || ''}">+ New</button>` : esc(a.contact_name || '—')}
       ${a.contact_email || a.contact_phone ? `<div class="small muted">${[a.contact_email ? `<a href="mailto:${esc(a.contact_email)}">${esc(a.contact_email)}</a>` : '', esc(a.contact_phone || '')].filter(Boolean).join(' · ')}</div>` : ''}</dd>
-    ${phone ? '' : `<dt>Server roles</dt><dd>${(a.roles || []).length ? a.roles.map((r) => `<a href="#/roles">${badge(r.label, 'info')}</a>`).join(' ') : `<span class="muted">${a.roles_at ? 'none detected' : 'not checked yet'}</span>`}</dd>
+    ${phone ? '' : `<dt>Server roles</dt><dd>${(a.roles || []).length ? a.roles.map((r) => `<a href="#/roles">${badge(r.label, 'info')}</a>`).join(' ') : `<span class="muted">${a.roles_manual ? 'none (set by hand)' : a.roles_at ? 'none detected' : 'not checked yet'}</span>`}
+      ${a.roles_manual && (a.roles || []).length ? ` <span class="small muted">set by hand</span>` : ''}${can('tech') && (a.role_choices || []).length ? ' <button class="btn sm" id="ov-roles">Edit</button>' : ''}</dd>
     <dt>Patch policy</dt><dd>${p ? `<a href="#/patching/policies/${p.id}">${esc(p.name)}</a>${patch.source === 'override' ? ` ${badge('override', 'warn')}` : ''}
       <div class="small muted">${p.window.open ? `Window open until ${esc(p.window.open_until)}` : p.window.next_start ? `Next window ${esc(p.window.next_start)}` : ''}</div>`
     : patch.source === 'override-none' ? `${badge('patching disabled', 'warn')} <span class="small muted">(override)</span>` : '<span class="muted">none</span>'}</dd>`}
@@ -4634,6 +4927,7 @@ async function devAssignCard(a) {
     const w = (await api('GET', '/api/warranty')).find((x) => x.id === a.id);
     warrantyModal(w, () => router());
   }));
+  $('#ov-roles')?.addEventListener('click', () => deviceRolesModal(a));
   $('#ov-contact')?.addEventListener('change', guard(async (e) => {
     await api('PUT', `/api/agents/${a.id}`, { contact_id: e.target.value || null });
     toast('Contact assigned');

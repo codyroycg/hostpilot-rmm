@@ -5,6 +5,7 @@ import { HttpError, randHex, sha256, hashPassword, verifyPassword, SHELLS, clamp
 import { queueJobs, isPolling, waitForJob } from './jobs.js';
 import { AGENT_VERSIONS, ANDROID_AGENT } from './agent-routes.js';
 import { createRemoteSession } from './remote.js';
+import { readTrack, lastPositions, tracking as gpsTracking } from './gps.js';
 import { createTerminalSession } from './terminal.js';
 import { startLive, readLive, readLiveNet } from './live.js';
 import { normalizeCidr, presentNetDevice, NET_TYPES } from './netmap.js';
@@ -12,12 +13,12 @@ import { ruleCatalog, cleanPolicy, policyTargets } from './policies.js';
 import { runPolicy, queueRoleDetect, checkWarranty } from './tasks.js';
 import { deviceHistory } from './history.js';
 import { createShot, listShots, shotFile, deleteShot } from './screenshots.js';
-import { PACKS, roleDashboard, savePackLevels } from './roles.js';
+import { PACKS, roleDashboard, savePackLevels, setManualRoles, rolesFor } from './roles.js';
 import {
   CATEGORIES, categorize, ukey, listPolicies, presentPolicy as presentPatchPolicy, cleanPatchPolicy, effectivePolicy, approvalFor, manualApprovals,
   setApprovals, approvalQueue, patchDevices, patchDashboard, describeWindow, patchTimeZone,
 } from './patching.js';
-import { techSend, techRead, conversations, unreadSummary } from './chat.js';
+import { techSend, techRead, conversations, unreadSummary, privacyNotice } from './chat.js';
 import { getTask, buildTask, baseName, supportsTask } from './task-catalog.js';
 import { normMac, isPrivateV4, wakeOnLan, agentWakeTarget } from './wol.js';
 import { createTransfer, getTransfer, receiveInto, sendFile, removeTransfer } from './transfers.js';
@@ -244,6 +245,11 @@ function presentAgent(a) {
     maintenance: !!a.maintenance,
     update_pending: a.agent_version && AGENT_VERSIONS[a.platform] && a.agent_version !== AGENT_VERSIONS[a.platform],
     roles: json(a.roles, []).map((r) => ({ ...r, label: PACKS[r.id]?.label || r.id })),
+    roles_manual: a.roles_manual != null,
+    role_choices: rolesFor(a.platform).map((id) => ({ id, label: PACKS[id].label })),
+    privacy_mode: !!a.privacy_mode,
+    privacy_by: a.privacy_mode ? a.privacy_by || null : null,
+    privacy_at: a.privacy_mode ? a.privacy_at || null : null,
     wsus: !!a.wsus,
   };
 }
@@ -253,6 +259,19 @@ const AGENT_SELECT = `SELECT a.*, c.name AS client_name, ct.name AS contact_name
   (SELECT username FROM users WHERE id=a.added_by) AS added_by_name,
   (SELECT COUNT(*) FROM alerts al WHERE al.agent_id=a.id AND al.status IN ('open','ack')) AS open_alerts
   FROM agents a LEFT JOIN clients c ON c.id=a.client_id LEFT JOIN contacts ct ON ct.id=a.contact_id`;
+
+/**
+ * Privacy mode: the device's user blocked remote access from the tray icon. Technicians are refused; admins may
+ * still connect (logged, and the user is told in the chat window).
+ */
+export function privacyGuard(u, a, what) {
+  if (!a.privacy_mode) return;
+  if (u.role !== 'admin') {
+    throw new HttpError(423, `The user of ${a.hostname} turned on privacy mode${a.privacy_by ? ` (${a.privacy_by})` : ''}, which blocks ${what}. An admin can override it.`);
+  }
+  audit(u.username, 'privacy.override', `${a.hostname}: ${what}`);
+  try { privacyNotice(a.id, `An administrator (${u.username}) started ${what} on this computer while privacy mode is on.`); } catch { /* best effort */ }
+}
 
 export function loadAgent(id) {
   const a = get(`${AGENT_SELECT} WHERE a.id=?`, id);
@@ -604,6 +623,7 @@ route('POST', '/api/agents/:id/remote', (ctx) => {
   requirePerm(u, 'remote');
   const a = loadAgent(ctx.params.id);
   if (!['windows', 'android'].includes(a.platform)) throw new HttpError(400, 'Remote control is available for Windows and Android devices');
+  privacyGuard(u, a, 'a remote control session');
   return createRemoteSession({ id: a.id, hostname: a.hostname, platform: a.platform }, u);
 });
 
@@ -1029,7 +1049,7 @@ route('POST', '/api/settings/test-email', async (ctx) => {
 // ---------- settings, users, audit ----------
 
 // passwords and client secrets never leave the server: the console sees "********" and sending that back keeps them
-const SECRET_SETTINGS = ['smtp_pass', 'oidc_client_secret'];
+const SECRET_SETTINGS = ['smtp_pass', 'oidc_client_secret', 'ipinfo_token'];
 const maskSettings = (s) => Object.fromEntries(Object.entries(s).map(([k, v]) => [k, SECRET_SETTINGS.includes(k) && v ? '********' : v]));
 route('GET', '/api/settings', (ctx) => {
   need(ctx, 'admin');
@@ -1049,6 +1069,9 @@ route('PUT', '/api/settings', (ctx) => {
     if (!ok) throw new HttpError(400, 'Server address: enter just the address, e.g. https://rmm.example.com');
     b.server_url = v;
   }
+  if (Number(b.move_agents) === 1 && !(b.server_url ?? getSettings().server_url)) {
+    throw new HttpError(400, 'Enter the server address first: agents are moved to that address');
+  }
   if (b.custom_fields !== undefined) {
     let defs = [];
     try { defs = typeof b.custom_fields === 'string' ? JSON.parse(b.custom_fields || '[]') : b.custom_fields; } catch { throw new HttpError(400, 'Custom fields: invalid list'); }
@@ -1063,6 +1086,22 @@ route('PUT', '/api/settings', (ctx) => {
   saveSettings(b);
   audit(u.username, 'settings.update', Object.keys(b).join(', '));
   return maskSettings(getSettings());
+});
+
+// Settings → Server address: which address each device's agent uses, and whether moving them worked
+route('GET', '/api/settings/agent-addresses', (ctx) => {
+  need(ctx, 'admin');
+  const s = getSettings();
+  let target = '';
+  try { const u = new URL(s.server_url); target = `${u.protocol}//${u.host}`.toLowerCase(); } catch { /* not set */ }
+  const groups = new Map();
+  for (const a of all(`SELECT id, hostname, platform, last_seen, agent_origin, move_error, move_at, maintenance FROM agents ORDER BY hostname COLLATE NOCASE`)) {
+    const key = a.agent_origin || '';
+    if (!groups.has(key)) groups.set(key, { origin: key, current: !!target && key === target, devices: [] });
+    groups.get(key).devices.push({ id: a.id, hostname: a.hostname, platform: a.platform, online: isOnline(a), last_seen: a.last_seen,
+      move_error: a.move_error || null, move_at: a.move_at || null });
+  }
+  return { target, move_agents: !!s.move_agents, groups: [...groups.values()].sort((x, y) => y.current - x.current || y.devices.length - x.devices.length) };
 });
 
 route('POST', '/api/settings/test-webhook', async (ctx) => {
@@ -1660,6 +1699,22 @@ route('GET', '/api/agents/:id/live', (ctx) => { need(ctx); return readLive(ctx.p
 // Network tab: per-interface live rates; ?since=<ms> returns only newer samples
 route('GET', '/api/agents/:id/live/net', (ctx) => { need(ctx); return readLiveNet(ctx.params.id, ctx.query.get('since')); });
 
+// ---------- live location (map) ----------
+// GET /api/agents/:id/gps?since=<ms>&live=1 — the track since `since`; live=1 (the map is open) keeps the device
+// reporting its position every gps_interval seconds (Android app, Windows location service)
+route('GET', '/api/agents/:id/gps', (ctx) => {
+  const u = need(ctx, 'tech');
+  const a = loadAgent(ctx.params.id);
+  const live = ctx.query.get('live') === '1';
+  if (live && a.privacy_mode && !gpsTracking(a.id)) privacyGuard(u, a, 'live location tracking');
+  return readTrack(a, u.username, { since: ctx.query.get('since'), live });
+});
+// fleet map: newest position of every device the user can see
+route('GET', '/api/locations', (ctx) => {
+  need(ctx, 'tech');
+  return lastPositions(all(`SELECT a.id, a.hostname, a.platform, a.isp_loc, a.isp_ip, a.public_ip FROM agents a WHERE ${agentScopeSql('a')}`));
+});
+
 // ---------- terminal (Linux) ----------
 
 route('POST', '/api/agents/:id/terminal', (ctx) => {
@@ -1667,6 +1722,7 @@ route('POST', '/api/agents/:id/terminal', (ctx) => {
   requirePerm(u, 'terminal');
   const a = loadAgent(ctx.params.id);
   const shell = a.platform === 'windows' ? (ctx.body.shell === 'cmd' ? 'cmd' : 'powershell') : 'bash';
+  privacyGuard(u, a, 'a terminal session');
   return createTerminalSession({ id: a.id, hostname: a.hostname, platform: a.platform }, u, shell);
 });
 
@@ -1702,7 +1758,7 @@ route('GET', '/api/me/notifications', (ctx) => {
   const since = clampInt(ctx.query.get('since'), 0, Number.MAX_SAFE_INTEGER, Date.now() - 86400000);
   const items = all(`SELECT j.id, j.name, j.status, j.finished_at, j.agent_id, a.hostname FROM jobs j JOIN agents a ON a.id=j.agent_id
                      WHERE j.created_by=? AND j.finished_at > ? AND j.status NOT IN ('queued','running')
-                       AND COALESCE(j.task,'') NOT IN ('metrics.live','netconn.watch','terminal.open','files.list','users.list','software.search','proc.list','svc.list','reg.list','fw.list')
+                       AND COALESCE(j.task,'') NOT IN ('metrics.live','netconn.watch','gps.watch','terminal.open','files.list','users.list','software.search','proc.list','svc.list','reg.list','fw.list')
                        AND j.shell!='_remote' ORDER BY j.finished_at DESC LIMIT 30`, u.username, since);
   return { now: Date.now(), items };
 });
@@ -1789,6 +1845,7 @@ route('POST', '/api/agents/:id/screenshot', async (ctx) => {
   const a = loadAgent(ctx.params.id);
   if (a.platform !== 'windows') throw new HttpError(400, 'Screenshots are available on Windows devices');
   if (!isOnline(a)) throw new HttpError(409, `${a.hostname} is offline`);
+  privacyGuard(u, a, 'a screenshot');
   const s = createShot(a.id, u.username);
   const job = await runTask(u, a, 'screenshot.take', { url: `/api/screenshot-upload/${s.id}?token=${s.token}` }, { wait: false, allowInternal: true });
   return { id: s.id, job };
@@ -1824,10 +1881,27 @@ route('PUT', '/api/roles/levels', (ctx) => {
 route('POST', '/api/roles/detect', (ctx) => {
   const u = need(ctx, 'tech');
   const ids = Array.isArray(ctx.body.agent_ids) ? ctx.body.agent_ids.map(String) : null;
-  const agents = (ids ? ids.map((id) => get('SELECT id, hostname, platform, last_seen, client_id FROM agents WHERE id=?', id)).filter((a) => a && deviceInScope(a))
-    : all(`SELECT id, hostname, platform, last_seen, client_id FROM agents a WHERE ${agentScopeSql('a')}`)).filter(isOnline);
+  const agents = (ids ? ids.map((id) => get('SELECT id, hostname, platform, last_seen, client_id, roles_manual FROM agents WHERE id=?', id)).filter((a) => a && deviceInScope(a))
+    : all(`SELECT id, hostname, platform, last_seen, client_id, roles_manual FROM agents a WHERE ${agentScopeSql('a')}`)).filter((a) => isOnline(a) && a.roles_manual == null);
   const r = queueRoleDetect(agents, u.username);
   return { created: r.created, batch_id: r.batch_id };
+});
+// automatic detection on/off for all devices (role_scan_hours: 0 = off)
+route('PUT', '/api/roles/auto', (ctx) => {
+  const u = need(ctx, 'admin');
+  const hours = clampInt(ctx.body.hours, 0, 24 * 30, 24);
+  saveSettings({ role_scan_hours: hours });
+  audit(u.username, 'roles.auto', hours ? `every ${hours} h` : 'off');
+  return { auto_hours: hours };
+});
+// one device's roles: set by hand ({roles: [ids]}) or back to automatic ({roles: null})
+route('PUT', '/api/agents/:id/roles', (ctx) => {
+  const u = need(ctx, 'tech');
+  const a = loadAgent(ctx.params.id);
+  const ids = ctx.body.roles == null ? null : Array.isArray(ctx.body.roles) ? ctx.body.roles : [];
+  const roles = setManualRoles(a.id, ids);
+  audit(u.username, 'roles.set', `${a.hostname}: ${ids ? ids.join(', ') || 'none' : 'automatic'}`);
+  return { roles, manual: ids != null };
 });
 
 // ---------- patch manager ----------

@@ -81,7 +81,7 @@ export async function devicePoll(token, after, waitSec, res) {
   const now = Date.now();
   run("UPDATE chat_messages SET read_at=? WHERE agent_id=? AND direction='tech' AND read_at IS NULL", now, a.id);
   if (msgs.some((m) => m.direction === 'tech' && !m.read_at)) wake(techWaiters, a.id); // tell the technician it was delivered
-  return { hostname: a.hostname, messages: msgs };
+  return { hostname: a.hostname, messages: msgs, privacy: !!get('SELECT privacy_mode FROM agents WHERE id=?', a.id)?.privacy_mode };
 }
 
 export function deviceSend(token, author, body) {
@@ -92,3 +92,33 @@ export function deviceSend(token, author, body) {
 }
 
 export const waitAnyUserMessage = (ms, res) => wait(techWaiters, '*', ms, res);
+
+// ---------- privacy mode ----------
+// The device's user can block remote control, screenshots and the terminal from the tray icon (or the Android
+// agent app). Technicians are refused; admins can still connect, and the user gets a chat message saying so.
+
+/** Turns privacy mode on/off for a device. `by` is the local user name, for the audit log. */
+export function setPrivacy(agentId, on, by) {
+  const a = get('SELECT id, hostname, privacy_mode FROM agents WHERE id=?', agentId);
+  if (!a) throw new HttpError(404, 'Unknown device');
+  on = on ? 1 : 0;
+  if (on !== (a.privacy_mode ? 1 : 0)) {
+    const who = String(by || 'device user').replace(/[^\w .@\\-]/g, '').slice(0, 80) || 'device user';
+    run('UPDATE agents SET privacy_mode=?, privacy_by=?, privacy_at=? WHERE id=?', on, who, Date.now(), a.id);
+    run('INSERT INTO audit(ts, username, action, detail) VALUES(?,?,?,?)', Date.now(), `${who} (on ${a.hostname})`, on ? 'privacy.on' : 'privacy.off', a.hostname);
+    wake(deviceWaiters, a.id);
+  }
+  return { privacy: !!on };
+}
+
+export function devicePrivacy(token, on, by) {
+  const a = deviceAgent(token);
+  if (on === undefined) return { privacy: !!get('SELECT privacy_mode FROM agents WHERE id=?', a.id)?.privacy_mode };
+  return setPrivacy(a.id, on, by);
+}
+
+/** Tells the device's user (chat window on the tray icon) that an admin connected despite privacy mode. */
+export function privacyNotice(agentId, text) {
+  run('INSERT INTO chat_messages(agent_id, direction, author, body, created_at) VALUES(?,?,?,?,?)', agentId, 'tech', 'HostPilot', cleanBody(text), Date.now());
+  wake(deviceWaiters, agentId); wake(techWaiters, agentId);
+}

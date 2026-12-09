@@ -226,14 +226,19 @@ route('GET', '/api/agents/:id/connections', (ctx) => {
 const isOnline = (a) => isPolling(a.id) || (a.last_seen && Date.now() - a.last_seen < onlineWindow(a));
 
 export function ensureSamplers(onlyIds = null) {
-  const list = all(`SELECT id, hostname, platform, last_seen, agent_version, netmon FROM agents WHERE netmon=1 AND platform IN ('windows','linux','macos')`)
+  const list = all(`SELECT id, hostname, platform, last_seen, agent_version, netmon, agent_origin, move_at FROM agents WHERE netmon=1 AND platform IN ('windows','linux','macos')`)
     .filter((a) => !onlyIds || onlyIds.includes(a.id));
+  const st = getSettings();
+  let moveTo = '';
+  try { if (st.move_agents && st.server_url) { const u = new URL(st.server_url); moveTo = `${u.protocol}//${u.host}`.toLowerCase(); } } catch { /* no address */ }
   for (const a of list) {
     const s = sessions.get(a.id);
     if (s && alive(s)) continue;
     if (!isOnline(a)) continue;
     // an agent only updates itself while no job runs: let a pending update through before starting another sampler
     if (a.agent_version && AGENT_VERSIONS[a.platform] && a.agent_version !== AGENT_VERSIONS[a.platform]) continue;
+    // the same for a move to a new server address, unless it was just tried and failed (logging resumes until the next try)
+    if (moveTo && a.agent_origin && a.agent_origin !== moveTo && !(a.move_at && Date.now() - a.move_at < 15 * 60000)) continue;
     try { startSampler(a, 'scheduler'); } catch (e) { console.error('[netmon]', a.hostname, e.message); }
   }
 }

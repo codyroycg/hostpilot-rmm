@@ -134,6 +134,17 @@ addColumn('agents', 'net_ifaces', 'TEXT');        // JSON list of network interf
 addColumn('agents', 'net_rx_total', 'INTEGER');   // last byte counters, to turn into rates
 addColumn('agents', 'net_tx_total', 'INTEGER');
 addColumn('agents', 'net_ts', 'INTEGER');
+addColumn('agents', 'agent_origin', 'TEXT');      // server address the agent is configured with (scheme://host[:port])
+addColumn('agents', 'move_error', 'TEXT');        // why the last switch to a new server address failed
+addColumn('agents', 'move_at', 'INTEGER');
+addColumn('agents', 'privacy_mode', 'INTEGER DEFAULT 0'); // the device's user blocked remote access (tray icon / agent app)
+addColumn('agents', 'privacy_by', 'TEXT');
+addColumn('agents', 'privacy_at', 'INTEGER');
+addColumn('agents', 'isp', 'TEXT');               // internet provider of public_ip (looked up by the server)
+addColumn('agents', 'isp_ip', 'TEXT');            // the public_ip that isp belongs to
+addColumn('agents', 'isp_loc', 'TEXT');           // "lat,lon,City, Region, CC": approximate place of that IP
+addColumn('agents', 'roles_manual', 'TEXT');      // JSON list of roles set by hand; NULL = detect automatically
+addColumn('agents', 'usb_disabled', 'TEXT');      // JSON list of USB devices disconnected from HostPilot
 addColumn('metrics', 'net_rx', 'REAL');           // bytes/second
 addColumn('metrics', 'net_tx', 'REAL');
 
@@ -284,6 +295,7 @@ export function tx(fn) {
 // ---- settings ----
 export const SETTING_DEFAULTS = {
   server_url: '',      // address agents and download links use, e.g. https://rmm.example.com (empty = PUBLIC_URL, else the browser's address)
+  move_agents: 0,      // 1 = tell agents using another address to switch to server_url (they check it works first)
   cpu_threshold: 90,
   mem_threshold: 90,
   disk_threshold: 90,
@@ -300,7 +312,10 @@ export const SETTING_DEFAULTS = {
   watch_services_linux: '',
   watch_services_macos: '',
   role_packs: '',      // JSON {packId: 'off'|'low'|'high'} for role monitoring (missing = 'high')
-  role_scan_hours: 24, // how often server roles are detected
+  role_scan_hours: 24, // how often server roles are detected (0 = only by hand)
+  isp_lookup: 1,       // 1 = look up the internet provider of each device's public IP (ipinfo.io); 0 = off
+  ipinfo_token: '',    // optional ipinfo.io access token (raises the free lookup limit)
+  gps_interval: 30,    // seconds between location fixes while someone watches a device's live map
   patch_timezone: '',  // IANA zone for patch windows (empty = the server's zone)
   warranty_alert_days: 30, // warn this many days before a device's warranty ends (0 = no warranty alerts)
   portal_enabled: 1,   // end-user self-service portal at /portal

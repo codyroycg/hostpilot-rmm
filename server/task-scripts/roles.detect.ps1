@@ -22,14 +22,16 @@ if ($isServer) {
     try { $shared = @(Get-Printer -ErrorAction Stop | Where-Object { $_.Shared }) } catch {}
     if ($shared.Count) { Emit 'print_server' @('Spooler') }
 }
-if ($svcs['vmms']) { Emit 'hyperv' @('vmms', 'vmcompute') }
+# Hyper-V, IIS, Docker and databases are common on workstations for WSL, development or a single app: on Windows
+# 10/11 they aren't treated as server roles (set them by hand on the device if that workstation is a server).
+if ($isServer -and $svcs['vmms']) { Emit 'hyperv' @('vmms', 'vmcompute') }
 $sql = @(Like 'MSSQLSERVER') + @(Like 'MSSQL$*') + @(Like 'SQLSERVERAGENT') + @(Like 'SQLAgent$*')
 if ($sql.Count) { Emit 'sql_server' $sql }
 if ($svcs['msexchangeis'] -or $svcs['msexchangetransport']) { Emit 'exchange' @('MSExchangeIS', 'MSExchangeTransport', 'MSExchangeFrontEndTransport', 'MSExchangeServiceHost') }
-if ($svcs['w3svc']) { Emit 'iis' @('W3SVC', 'WAS') }
-$veeam = @(Like 'Veeam*')
-if ($veeam.Count) { Emit 'backup' $veeam }
-if ($svcs['docker']) { Emit 'docker' @('docker') }
-if ($svcs['mysql'] -or (Like 'MySQL*').Count -or (Like 'MariaDB*').Count) { Emit 'mysql' (@(Like 'MySQL*') + @(Like 'MariaDB*')) }
-if ((Like 'postgresql*').Count) { Emit 'postgresql' (Like 'postgresql*') }
+if ($isServer -and $svcs['w3svc']) { Emit 'iis' @('W3SVC', 'WAS') }
+# Veeam Backup & Replication server (VeeamBackupSvc); a Veeam Agent on a workstation is not a backup server
+if ($svcs['veeambackupsvc']) { Emit 'backup' @(Like 'Veeam*') }
+if ($isServer -and $svcs['docker']) { Emit 'docker' @('docker') }
+if ($isServer -and ((Like 'MySQL*').Count -or (Like 'MariaDB*').Count)) { Emit 'mysql' (@(Like 'MySQL*') + @(Like 'MariaDB*')) }
+if ($isServer -and (Like 'postgresql*').Count) { Emit 'postgresql' (Like 'postgresql*') }
 'Role detection finished'
