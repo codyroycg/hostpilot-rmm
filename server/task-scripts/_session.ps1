@@ -1,5 +1,5 @@
 # Signed-in user sessions: the agent runs as SYSTEM in session 0, so anything the user should see or hear has to be
-# started in their session, as them. Used by session.lock / session.message / session.ring.
+# started in their session, as them. Used by session.message.
 if (-not ('HostPilotSession.S' -as [type])) {
     Add-Type -Language CSharp -TypeDefinition @'
 using System;

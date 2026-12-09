@@ -1,5 +1,5 @@
 # Signed-in desktop users: the agent runs as root, so what the user should see or hear runs as them, with the
-# display / D-Bus / sound settings of their desktop. Used by session.lock / session.message / session.ring.
+# display / D-Bus / sound settings of their desktop. Used by session.message.
 
 # Prints "user uid session-id" for every active graphical session (logind); without logind, "user uid -" for users
 # signed in on a display.

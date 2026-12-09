@@ -28,11 +28,9 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
   - **⏻ Power on** wakes the device with Wake-on-LAN (see below).
   - **↻ Reboot** and **⏼ Shut down** act now, or warn the signed-in user and act after N minutes (with your own message). **Cancel scheduled …** stops a pending one.
   - Windows, Linux and macOS; reboot and shut down only work on online devices, so they're never queued for later.
-- **Lock, Ring, Send message (computers)**: buttons at the top of a Windows, Linux or macOS device page. They act on whoever is signed in, as that user, and the console shows the result ("Locked: …", or why it couldn't be done). Online devices only.
-  - **🔒 Lock** locks the screen of every signed-in session; apps keep running. On Windows the result confirms the lock screen is up. On Linux it uses logind (GNOME, KDE, Cinnamon, MATE…) or the desktop's own locker. On a Mac it turns the display off, which locks when the password is required immediately (the macOS default).
-  - **🔔 Ring** plays an alarm at full volume (unmuted) for 15 s – 5 min and puts the volume back afterwards. On Windows a small window lets the user stop it. Someone has to be signed in: the login screen has no sound session.
+- **Send message (computers)**: a button at the top of a Windows, Linux or macOS device page. It acts on whoever is signed in, as that user, and the console shows the result. Online devices only.
   - **💬 Send message** shows a window that stays until it is closed (Windows message box; zenity / kdialog / xmessage plus a notification on Linux, and a terminal broadcast; a dialog on macOS).
-  - There is no remote **Unlock** for computers: Windows, macOS and Linux don't let software dismiss the sign-in screen. Use Remote control (Windows) to type the password.
+  - **Lock, Ring and Unlock are Android only.** Computers don't have them.
 - **Remote control (Windows)**: view and control the screen in a browser tab, with no app to install on either side. It follows UAC prompts and the login screen, sends only changed regions, and has quality presets, special-key combos (Win, Alt+Tab, Ctrl+Shift+Esc…) and "type text" for pasting passwords.
 - **Linux terminal**: a full interactive root shell in the browser (xterm.js), so `top`, `vim`, `htop` and tab completion work. It needs only bash, curl, and util-linux `script` on the server.
 - **File browser**: browse drives and folders, then upload (drag & drop), download (folders come as .zip / .tar.gz), rename, delete, or create folders.

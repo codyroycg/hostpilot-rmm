@@ -1768,7 +1768,7 @@ async function pageDevice(view, id, tab = 'overview') {
       ${can('tech') ? `<button class="btn${a.online ? '' : ' primary'}" data-action="wake" data-id="${a.id}" title="Power on with Wake-on-LAN: a magic packet sent from another HostPilot device on the same network">⏻ Power on</button>` : ''}
       ${can('tech') ? `<button class="btn" data-action="reboot" data-id="${a.id}" ${a.online ? '' : 'disabled'} title="${a.online ? 'Restart this device now or after a warning' : 'The device is offline'}">↻ Reboot</button>` : ''}
       ${can('tech') ? `<button class="btn" data-action="shutdown" data-id="${a.id}" ${a.online ? '' : 'disabled'} title="${a.online ? 'Shut this device down now or after a warning' : 'The device is offline'}">⏼ Shut down</button>` : ''}
-      ${can('tech') && !isAppliance(a) ? [['lock', '🔒 Lock', 'Lock the screen of whoever is signed in'], ['ring', '🔔 Ring', 'Play an alarm at full volume to find the computer'], ['message', '💬 Send message', 'Show a message to whoever is signed in']]
+      ${can('tech') && !isAppliance(a) ? [['message', '💬 Send message', 'Show a message to whoever is signed in']]
         .map(([k, l, t]) => `<button class="btn" data-action="device-cmd" data-cmd="${k}" data-id="${a.id}" ${a.online ? '' : 'disabled'} title="${a.online ? t : 'The device is offline'}">${l}</button>`).join('') : ''}
       ${can('tech') ? `<button class="btn" data-action="run-on" data-ids="${a.id}">Run script</button><button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
@@ -1861,9 +1861,10 @@ function batteryMeter(level) {
   return `<div class="meter"><div class="bar ${cls}"><span style="width:${Math.max(0, Math.min(100, level))}%"></span></div><span class="n">${Math.round(level)}%</span></div>`;
 }
 
-/** Ring, Lock, Send message (phones and computers), Unlock and Locate (phones). */
+/** Send message (phones and computers); Ring, Lock, Unlock and Locate (phones only). */
 async function androidCommand(a, cmd) {
-  const phone = a.platform === 'android', mac = a.platform === 'macos';
+  const phone = a.platform === 'android';
+  if (!phone && cmd !== 'message') return toast('Only available on Android phones', 'bad');
   const send = async (task, args, what) => {
     const j = await deviceTask(a.id, phone ? task : task.replace(/^android\./, 'session.'), args, { wait: false });
     closeModal();
@@ -1873,9 +1874,7 @@ async function androidCommand(a, cmd) {
     return j;
   };
   if (cmd === 'ring') {
-    const m = openModal(`Ring ${esc(a.hostname)}`, `<form id="ar-form"><p class="small muted">${phone
-      ? 'Plays the alarm sound at full volume, even when the device is on silent, until someone taps Stop or the time runs out.'
-      : `Plays an alarm at full volume${mac ? '' : ' (unmuted)'} for whoever is signed in at the computer${a.platform === 'windows' ? ', with a window to stop it' : ''}. The volume is put back afterwards. Somebody has to be signed in: at the login screen there is no sound session.`}</p>
+    const m = openModal(`Ring ${esc(a.hostname)}`, `<form id="ar-form"><p class="small muted">Plays the alarm sound at full volume, even when the device is on silent, until someone taps Stop or the time runs out.</p>
       <div class="field"><label>Ring for</label><select name="seconds"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option></select></div></form>`,
     { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" form="ar-form">Ring</button>' });
     $('#ar-form', m).addEventListener('submit', guard(async (e) => { e.preventDefault(); await send('android.ring', { seconds: Number(new FormData(e.target).get('seconds')) }, 'Ring'); }));
@@ -1885,11 +1884,6 @@ async function androidCommand(a, cmd) {
       <p class="small muted">${phone ? 'Shows as a notification on the device.' : 'Shows in a window on the screen of everyone signed in, until they close it.'} ${a.mobile?.agent?.notifications === false ? '<strong style="color:var(--warn)">Notifications are turned off for the app on this device, so it can\'t be shown.</strong>' : ''}</p></form>`,
     { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn primary" form="am-form">Send</button>' });
     $('#am-form', m).addEventListener('submit', guard(async (e) => { e.preventDefault(); const f = new FormData(e.target); await send('android.message', { title: f.get('title'), text: f.get('text') }, 'Message'); }));
-  } else if (cmd === 'lock' && !phone) {
-    const m = openModal(`Lock ${esc(a.hostname)}`, `<form id="al-form"><p>Locks the screen of everyone signed in right away. Their apps keep running; they sign back in with their password${a.platform === 'windows' ? ', PIN or Windows Hello' : ''} as usual.</p>
-      ${mac ? '<p class="small muted">On a Mac this turns the display off, which locks it when the password is required immediately (the macOS default, under System Settings → Lock Screen).</p>' : ''}</form>`,
-    { foot: '<button class="btn" data-action="close-modal">Cancel</button><button class="btn danger" form="al-form">Lock now</button>' });
-    $('#al-form', m).addEventListener('submit', guard(async (e) => { e.preventDefault(); await send('android.lock', {}, 'Lock'); }));
   } else if (cmd === 'lock') {
     const off = a.mobile?.agent?.lock === false;
     const m = openModal(`Lock ${esc(a.hostname)}`, `<form id="al-form"><p>Locks the screen right away. The user unlocks it with their PIN, pattern, password or fingerprint as usual.</p>

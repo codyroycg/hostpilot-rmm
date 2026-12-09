@@ -238,16 +238,8 @@ export const TASKS = {
     },
   },
   'power.cancel': { title: () => 'Cancel scheduled restart / shutdown', timeout: 60, wait: 30, args: () => ({}) },
-  // the signed-in user's session on a computer (the Android app has its own android.* versions)
-  'session.lock': { title: () => 'Lock the screen', timeout: 60, wait: 30, args: () => ({}) },
-  'session.ring': {
-    title: (a) => `Ring for ${a.seconds} s`, timeout: 90, wait: 30,
-    args: (a) => {
-      const s = Math.round(Number(a.seconds ?? 30));
-      if (!Number.isFinite(s) || s < 5 || s > 300) throw new HttpError(400, 'Ring for 5-300 seconds');
-      return { seconds: String(s) };
-    },
-  },
+  // the signed-in user's session on a computer (the Android app has its own android.* versions).
+  // Lock and Ring are Android-only (android.lock / android.ring).
   'session.message': {
     title: (a) => `Message: ${a.title || a.text.slice(0, 40)}`, timeout: 60, wait: 30,
     args: (a) => ({ title: noCtl(a.title, 100, 'Title'), text: need(S(a.text, 1000).replace(/\r/g, '').trim(), 'Message') }),
