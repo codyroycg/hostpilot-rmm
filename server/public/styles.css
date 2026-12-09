@@ -691,4 +691,7 @@ button.tile:hover, .tile.sel { border-color: var(--accent); }
 .osm-zoom button:hover { background: #f1f1f1; }
 .osm-attr { position: absolute; right: 0; bottom: 0; padding: 2px 6px; font-size: 11px; background: rgba(255,255,255,.8); color: #333; }
 .osm-attr a { color: #0b63c7; }
-@media (max-width: 900px) { #gps-map { height: 380px !important; } }
+.ov-loc { margin-top: 12px; }
+.gps-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; align-items: start; }
+.gps-map { height: 420px; border-radius: 8px; }
+@media (max-width: 900px) { .gps-wrap { grid-template-columns: 1fr; } .gps-map { height: 320px; } }

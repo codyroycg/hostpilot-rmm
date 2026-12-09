@@ -1749,7 +1749,7 @@ async function pageDevice(view, id, tab = 'overview') {
   if (a.platform === 'android') return pageAndroid(view, a, tab);
   // pfSense / BusyBox run the small POSIX agent: inventory, monitoring, sh scripts and restart, but no file browser, terminal or task manager
   const tabs = isAppliance(a) ? [['overview', 'Overview'], ['network', 'Network'], ['terminal', 'Run command'], ['software', 'Packages'], ['history', 'History'], ['jobs', 'Script history'],
-    ['alerts', 'Alerts'], ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']] : [['overview', 'Overview'], ['network', 'Network'], ...(can('tech') ? [['location', 'Location']] : []), ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
+    ['alerts', 'Alerts'], ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']] : [['overview', 'Overview'], ['network', 'Network'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
     ['updates', 'Updates'], ['software', 'Software'], ['users', 'Users'], ['hardware', 'Hardware'], ['firewall', 'Firewall'], ['compliance', 'Compliance'],
     ...(win || a.platform === 'linux' ? [['chat', 'Chat']] : []), ...(win ? [['screenshots', 'Screenshots']] : []), ['history', 'History'], ['jobs', 'Script history'], ['alerts', 'Alerts'],
     ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']].filter(([k]) => k !== 'files' || allowed('files'));
@@ -1774,7 +1774,7 @@ async function pageDevice(view, id, tab = 'overview') {
   const fn = {
     overview: devOverview, network: devNetwork, terminal: devTerminal, files: devFiles, updates: devUpdates, software: devSoftware, users: devUsers,
     hardware: devHardware, firewall: devFirewall, tasks: devTaskManager, connections: devConnections, registry: devRegistry, compliance: devCompliance, chat: devChat,
-    jobs: devJobs, alerts: devAlerts, settings: devSettings, history: devHistory, screenshots: devScreenshots, tickets: devTickets, docs: devDocs, location: devLocation,
+    jobs: devJobs, alerts: devAlerts, settings: devSettings, history: devHistory, screenshots: devScreenshots, tickets: devTickets, docs: devDocs,
   }[tab] || devOverview;
   await fn(el, a);
 }
@@ -1873,7 +1873,7 @@ function osmMap(box, { center = [20, 0], zoom = 2 } = {}) {
 
 /** Fleet map: every device's newest position (GPS, or approximate from its public IP). */
 async function pageMap(view) {
-  view.innerHTML = `<div class="page-head"><div><h1>Map</h1><div class="muted small" style="margin-top:4px">Newest known position of each device. Solid dots: GPS / location service; orange dashed: approximate, from the public IP address. Open a device's Location tab for live tracking.</div></div>
+  view.innerHTML = `<div class="page-head"><div><h1>Map</h1><div class="muted small" style="margin-top:4px">Newest known position of each device. Solid dots: GPS / location service; orange dashed: approximate, from the public IP address. Live tracking is on each device's Overview.</div></div>
     <div class="row"><input type="search" id="map-q" placeholder="Filter devices…" style="width:220px"><button class="btn" id="map-fit">Show all</button></div></div>
     <div class="grid" style="grid-template-columns:minmax(0,1fr) 300px;gap:12px;align-items:start">
       <div class="card flush"><div id="fleet-map" style="height:calc(100vh - 210px);min-height:420px"></div></div>
@@ -1888,7 +1888,7 @@ async function pageMap(view) {
     map.layers.points = list.map((r) => ({ id: r.id, lat: r.lat, lon: r.lon, acc: r.approx ? 0 : r.acc, cls: r.approx ? 'approx' : 'now', label: r.hostname,
       title: `${r.hostname} · ${r.approx ? 'approximate (public IP)' : `${GPS_SRC[r.source] || r.source} · ${fmtAgo(r.ts)}`}` }));
     if (firstFit && list.length) { map.fit(list.map((r) => [r.lat, r.lon]), 14); firstFit = false; } else map.draw();
-    $('#map-list').innerHTML = list.length ? list.map((r) => `<tr><td><a href="#/devices/${r.id}/location"><strong>${esc(r.hostname)}</strong></a>
+    $('#map-list').innerHTML = list.length ? list.map((r) => `<tr><td><a href="#/devices/${r.id}/overview"><strong>${esc(r.hostname)}</strong></a>
       <div class="small muted">${r.approx ? 'Approximate (public IP)' : `${esc(GPS_SRC[r.source] || r.source || '')} · ${fmtAgo(r.ts)}`}</div></td>
       <td style="text-align:right"><button class="btn sm" data-map-go="${esc(r.id)}">Show</button></td></tr>`).join('')
       : '<tr><td class="muted">No device has a known location yet. Phones report one with Locate or while their Location tab is open; other devices get an approximate one from their public IP.</td></tr>';
@@ -1897,27 +1897,29 @@ async function pageMap(view) {
   $('#map-q').addEventListener('input', () => { firstFit = true; render(); });
   $('#map-fit').addEventListener('click', () => { const l = shown(); if (l.length) map.fit(l.map((r) => [r.lat, r.lon]), 14); });
   $('#map-list').addEventListener('click', (e) => { const b = e.target.closest('[data-map-go]'); if (!b) return; const r = rows.find((x) => x.id === b.dataset.mapGo); if (r) map.setView(r.lat, r.lon, r.approx ? 11 : 16); });
-  $('#fleet-map').addEventListener('click', (e) => { const p = e.target.closest('[data-map-id]'); if (p) location.hash = `#/devices/${p.dataset.mapId}/location`; });
+  $('#fleet-map').addEventListener('click', (e) => { const p = e.target.closest('[data-map-id]'); if (p) location.hash = `#/devices/${p.dataset.mapId}/overview`; });
   await load();
   every(30000, load);
 }
 
 const GPS_RANGES = [['live', 'Live (since opened)'], ['1h', 'Last hour'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days']];
 const GPS_SRC = { gps: 'GPS', network: 'Wi-Fi / cell network', fused: 'Combined (GPS + network)', windows: 'Windows location service', android: 'Phone', ip: 'Public IP (approximate)' };
+/** Location card at the bottom of a device's Overview: stored track, and live tracking while switched on. */
 async function devLocation(el, a) {
-  const live = a.platform === 'android' || a.platform === 'windows';
+  const canLive = a.platform === 'android' || a.platform === 'windows';
+  let live = false;
   let range = localStorage.getItem('hp-gps-range') || '24h', follow = true, data = null;
   const opened = Date.now();
-  el.innerHTML = `<div class="card" style="margin-bottom:12px"><div class="row" style="justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <div><strong>Location</strong> <span id="gps-state" class="small"></span>
-        <div class="small muted" id="gps-sub">${live ? `While this tab is open, the device reports its position every ${'…'} seconds.` : 'This device has no location service HostPilot can read: the map shows the approximate place of its public IP address.'}</div></div>
-      <div class="row"><select id="gps-range" style="width:auto">${GPS_RANGES.map(([k, l]) => `<option value="${k}" ${k === range ? 'selected' : ''}>${l}</option>`).join('')}</select>
+  el.innerHTML = `<div class="card"><div class="row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+      <div><h3 style="margin:0;display:inline">Location</h3> <span id="gps-state" class="small"></span>
+        <div class="small muted" id="gps-sub"></div></div>
+      <div class="row">${canLive ? '<button class="btn sm" id="gps-live">▶ Track live</button>' : ''}<select id="gps-range" style="width:auto">${GPS_RANGES.map(([k, l]) => `<option value="${k}" ${k === range ? 'selected' : ''}>${l}</option>`).join('')}</select>
         <label class="check small"><input type="checkbox" id="gps-follow" checked> Follow</label>
-        <button class="btn sm" id="gps-fit">Show all</button></div></div></div>
-    <div class="grid" style="grid-template-columns:minmax(0,1fr) 280px;gap:12px;align-items:start">
-      <div class="card flush"><div id="gps-map" style="height:520px"></div></div>
-      <div class="card"><h3>Latest position</h3><dl class="kv" id="gps-last"><dd class="muted">Loading…</dd></dl>
-        <div class="row" id="gps-links" style="margin-top:8px"></div></div></div>`;
+        <button class="btn sm" id="gps-fit">Show all</button></div></div>
+    <div class="gps-wrap">
+      <div id="gps-map" class="gps-map"></div>
+      <div><dl class="kv" id="gps-last"><dd class="muted">Loading…</dd></dl>
+        <div class="row" id="gps-links" style="margin-top:8px"></div></div></div></div>`;
   const map = osmMap($('#gps-map', el), { center: [30, 0], zoom: 2 });
   map.onMove = () => { if ($('#gps-follow', el).checked) $('#gps-follow', el).checked = false; follow = false; };
   const sinceFor = () => ({ live: opened, '1h': Date.now() - 3600e3, '24h': Date.now() - 86400e3, '7d': Date.now() - 7 * 86400e3, '30d': Date.now() - 30 * 86400e3 }[range] || Date.now() - 86400e3);
@@ -1940,10 +1942,10 @@ async function devLocation(el, a) {
     if (cur) first = false; // zoom in on the first position, even when it arrives later
     const st = $('#gps-state', el);
     const fresh = last && Date.now() - last.ts < Math.max(90e3, data.interval * 3000);
-    st.innerHTML = !live ? badge('approximate', 'info') : data.live ? (fresh ? badge('● live', 'ok') : badge(data.status || 'waiting for a position', 'warn')) : badge('not tracking');
-    $('#gps-sub', el).textContent = live
-      ? `While this tab is open, the device reports its position about every ${data.interval} s${a.platform === 'android' ? ' (a sleeping phone may report less often)' : ''}. ${a.online ? '' : 'The device is offline: showing the last known positions.'}`
-      : 'This device has no location service HostPilot can read: the map shows the approximate place of its public IP address.';
+    st.innerHTML = !canLive && cur?.source === 'ip' ? badge('approximate', 'info') : !live ? '' : data.live ? (fresh ? badge('● live', 'ok') : badge(data.status || 'waiting for a position', 'warn')) : badge('not tracking');
+    $('#gps-sub', el).textContent = !canLive ? 'This device has no location service HostPilot can read: the map shows the approximate place of its public IP address.'
+      : live ? `While live tracking is on, the device reports its position about every ${data.interval} s${a.platform === 'android' ? ' (a sleeping phone may report less often)' : ''}. It stops by itself when you leave this page.`
+      : `Stored positions${a.platform === 'android' ? ' (from Locate and live tracking)' : ''}. Click Track live to follow the device.`;
     const kv = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : '');
     $('#gps-last', el).innerHTML = cur ? kv('Position', `<span class="mono">${cur.lat.toFixed(6)}, ${cur.lon.toFixed(6)}</span>`)
       + kv('Accuracy', cur.acc != null ? `within ${Math.round(cur.acc).toLocaleString()} m` : '')
@@ -1952,7 +1954,7 @@ async function devLocation(el, a) {
       + kv('Source', esc(GPS_SRC[cur.source] || cur.source || ''))
       + kv('Place', cur.source === 'ip' && data.ip?.place ? esc(data.ip.place) : '')
       + kv('Points', pts.length ? `${pts.length} in this range` : '')
-      : `<dd class="muted">${live ? (data.status || 'No position yet. Waiting for the device…') : 'No location known for this device.'}</dd>`;
+      : `<dd class="muted">${live ? (data.status || 'No position yet. Waiting for the device…') : canLive ? 'No stored position. Click Track live.' : 'No location known for this device.'}</dd>`;
     $('#gps-links', el).innerHTML = cur ? `<a class="btn sm" href="https://www.openstreetmap.org/?mlat=${cur.lat}&mlon=${cur.lon}#map=17/${cur.lat}/${cur.lon}" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>
       <a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${cur.lat},${cur.lon}`)}" target="_blank" rel="noopener noreferrer">Google Maps</a>` : '';
   };
@@ -1960,7 +1962,15 @@ async function devLocation(el, a) {
   $('#gps-follow', el).addEventListener('change', (e) => { follow = e.target.checked; if (follow) draw(); });
   $('#gps-fit', el).addEventListener('click', () => { if (map.layers.track.length > 1) map.fit(map.layers.track); else if (map.layers.points.length) { const p = map.layers.points.at(-1); map.setView(p.lat, p.lon, 15); } });
   await draw().catch((err) => { $('#gps-last', el).innerHTML = `<dd style="color:var(--bad)">${esc(err.message)}</dd>`; });
-  every(live ? 5000 : 60000, () => draw().catch(() => {}));
+  $('#gps-live', el)?.addEventListener('click', guard(async (e) => {
+    live = !live;
+    e.target.textContent = live ? '■ Stop live' : '▶ Track live';
+    e.target.classList.toggle('primary', live);
+    if (live && range !== 'live') { first = true; }
+    await draw().catch((err) => { live = false; e.target.textContent = '▶ Track live'; e.target.classList.remove('primary'); toast(err.message, 'bad'); });
+  }));
+  every(5000, () => (live ? draw().catch(() => {}) : null));
+  every(60000, () => (live ? null : draw().catch(() => {})));
 }
 
 // ---------------- Android phones & tablets ----------------
@@ -1968,7 +1978,7 @@ async function devLocation(el, a) {
 // inventory, battery, security posture and installed apps.
 async function pageAndroid(view, a, tab) {
   const tech = can('tech');
-  const tabs = [['overview', 'Overview'], ...(tech ? [['location', 'Location']] : []), ['software', 'Apps'], ['history', 'History'], ['jobs', 'Command history'], ['alerts', 'Alerts'],
+  const tabs = [['overview', 'Overview'], ['software', 'Apps'], ['history', 'History'], ['jobs', 'Command history'], ['alerts', 'Alerts'],
     ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']];
   const cmd = (k, label, title) => `<button class="btn" data-action="android-cmd" data-cmd="${k}" data-id="${a.id}" title="${esc(title)}">${label}</button>`;
   view.innerHTML = `
@@ -1979,7 +1989,7 @@ async function pageAndroid(view, a, tab) {
     ${a.online ? '' : `<div class="card small" style="margin-bottom:12px;border-color:var(--warn)">The device hasn't checked in for ${fmtAgo(a.last_seen).replace(/ ago$/, '')}. Commands wait and run when it's back online. If it stays offline while the phone is on, check that the HostPilot Agent app is allowed to use the battery without restrictions.</div>`}
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
-  const fn = { overview: androidOverview, location: devLocation, software: devSoftware, history: devHistory, jobs: devJobs, alerts: devAlerts, tickets: devTickets, docs: devDocs, settings: devSettings }[tab] || androidOverview;
+  const fn = { overview: androidOverview, software: devSoftware, history: devHistory, jobs: devJobs, alerts: devAlerts, tickets: devTickets, docs: devDocs, settings: devSettings }[tab] || androidOverview;
   await fn($('#tab'), a);
 }
 
@@ -2016,11 +2026,6 @@ async function androidOverview(el, a) {
       ${kv('Agent version', `<span class="mono">${esc(a.agent_version)}</span>${a.update_pending ? ' ' + badge('update available', 'info') : ''}`)}
       ${kv('Apps inventory', a.inventory_at ? fmtAgo(a.inventory_at) : 'pending')}
     </dl></div>
-    <div class="card"><h3>Location</h3>${loc && loc.lat != null
-      ? `<dl class="kv">${kv('Position', `<span class="mono">${Number(loc.lat).toFixed(5)}, ${Number(loc.lon).toFixed(5)}</span> <span class="muted">(within ${esc(loc.acc)} m)</span>`)}${kv('When', `${fmtDate(loc.ts)} <span class="muted">(${fmtAgo(loc.ts)})</span>`)}</dl>
-        <div class="row" style="margin-top:8px"><a class="btn sm" href="https://www.openstreetmap.org/?mlat=${encodeURIComponent(loc.lat)}&mlon=${encodeURIComponent(loc.lon)}#map=17/${encodeURIComponent(loc.lat)}/${encodeURIComponent(loc.lon)}" target="_blank" rel="noopener noreferrer">Open map</a>
-        <a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${loc.lat},${loc.lon}`)}" target="_blank" rel="noopener noreferrer">Google Maps</a></div>`
-      : '<div class="small muted">No position yet. Press <strong>Locate</strong> to ask the device for it (the app needs location access, set to "Allow all the time").</div>'}</div>
     <div class="card"><h3>What the agent may do</h3><table class="dash"><tbody>
       ${perm(p.battery_unrestricted, 'Stay connected', 'Battery unrestricted, so it checks in while the screen is off')}
       ${perm(p.notifications, 'Notifications', 'Needed for Send message and the Ring alert')}
@@ -2031,8 +2036,9 @@ async function androidOverview(el, a) {
     <div class="card" id="ov-assign"><h3>Contact, roles & patching</h3><div class="muted small">Loading…</div></div>
     ${chartCard('perf', 'Memory & storage')}
     ${a.notes ? `<div class="card"><h3>Notes</h3><div style="white-space:pre-wrap">${esc(a.notes)}</div></div>` : ''}
-  </div>`;
+  </div>${can('tech') ? '<div id="ov-loc" class="ov-loc"></div>' : ''}`;
   const perf = chartPanel(a, 'perf', [['mem', 'Memory', 'var(--c2)'], ['disk', 'Storage', 'var(--c3)']]);
+  if (can('tech')) devLocation($('#ov-loc', el), a).catch(() => {});
   await Promise.all([perf(), devAssignCard(a).catch(() => {})]);
 }
 
@@ -2159,7 +2165,8 @@ async function devOverview(el, a) {
       <div><div class="l"><span style="color:var(--c5)">↑</span> Upload</div><div class="v" id="net-tx">${a.online ? '…' : '—'}</div></div>
       <div class="l" id="net-now-note" style="align-self:flex-end">${a.online ? 'Current speed, updated every 2 seconds' : 'Device is offline'}</div></div>`)}
     ${a.notes ? `<div class="card"><h3>Notes</h3><div style="white-space:pre-wrap">${esc(a.notes)}</div></div>` : ''}
-  </div>`;
+  </div>${can('tech') ? '<div id="ov-loc" class="ov-loc"></div>' : ''}`;
+  if (can('tech')) devLocation($('#ov-loc', el), a).catch(() => {});
   const perf = chartPanel(a, 'perf', [['cpu', 'CPU', 'var(--c1)'], ['mem', 'Memory', 'var(--c2)'], ['disk', 'Fullest disk', 'var(--c3)']]);
   const net = chartPanel(a, 'net', [['net_rx', 'Download', 'var(--c4)'], ['net_tx', 'Upload', 'var(--c5)']], { rate: true });
   liveUtilization(a);

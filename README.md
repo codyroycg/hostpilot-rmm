@@ -230,10 +230,10 @@ While it's on, technicians get an error when they open remote control, a screens
 
 ### Live location (GPS)
 
-Each Windows and Android device has a **Location** tab, and **Map** in the menu shows every device on one map:
+Every device's **Overview** ends with a **Location** map showing its stored positions, and **Map** in the menu shows every device on one map. On Windows and Android, **Track live** follows the device:
 
-- **Android:** while the Location tab is open, the phone reports a fix about every 30 s (*Settings → `gps_interval`*, 5–300). It stops about 2 minutes after the tab is closed, so nothing is tracked while nobody is looking. The app needs location permission ("Allow all the time" for the screen-off case). **Locate** results are stored on the same track.
-- **Windows:** the tab starts a small job that reads the Windows location service (GPS if the computer has one, otherwise Wi-Fi positioning, which is usually within a few hundred metres, or worse on desktops). If Windows gives no position to the SYSTEM account, the job runs in the signed-in user's session instead. *Settings → Privacy → Location* must allow desktop apps. It stops on its own within about a minute of the tab being closed.
+- **Android:** while live tracking is on, the phone reports a fix about every 30 s (*Settings → `gps_interval`*, 5–300). It stops about 2 minutes after you leave the page, so nothing is tracked while nobody is looking. The app needs location permission ("Allow all the time" for the screen-off case). **Locate** results are stored on the same track.
+- **Windows:** Track live starts a small job that reads the Windows location service (GPS if the computer has one, otherwise Wi-Fi positioning, which is usually within a few hundred metres, or worse on desktops). If Windows gives no position to the SYSTEM account, the job runs in the signed-in user's session instead. *Settings → Privacy → Location* must allow desktop apps. It stops on its own within about a minute of you leaving the page.
 - **Everything else** (Linux, macOS, pfSense, BusyBox) gets an **approximate** position from its public IP address: the city of the ISP, shown dashed in orange.
 
 Positions are kept for 30 days and shown as a track with time ranges (live, hour, day, week, month). The map uses OpenStreetMap tiles, loaded by the browser from `tile.openstreetmap.org` (the CSP allows only that host). For heavy use, put your own tile server or a commercial provider in `MAP_TILE` at the top of the map code in `public/app.js` and in `img-src` in `src/index.js`. Live tracking counts as remote access for privacy mode.
