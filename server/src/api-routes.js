@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { route, clientIp, publicUrl } from './router.js';
+import { route, clientIp, publicUrl, signinLimiter } from './router.js';
 import { all, get, run, tx, getSettings, saveSettings, audit, SETTING_DEFAULTS } from './db.js';
 import { HttpError, randHex, sha256, hashPassword, verifyPassword, SHELLS, clampInt, onlineWindow } from './util.js';
 import { queueJobs, isPolling, waitForJob } from './jobs.js';
@@ -95,7 +95,7 @@ function startSession(ctx, u, how) {
 }
 export { startSession };
 
-const loginFailures = new Map(); // ip -> {count, until}
+const loginLimit = signinLimiter({ message: 'Too many failed logins. Try again in 15 minutes.' });
 
 function isSecure(req) {
   return req.socket.encrypted || String(req.headers['x-forwarded-proto'] || '').startsWith('https');
@@ -103,18 +103,16 @@ function isSecure(req) {
 
 route('POST', '/api/login', (ctx) => {
   const ip = clientIp(ctx.req);
-  const f = loginFailures.get(ip);
-  if (f && f.count >= 8 && f.until > Date.now()) throw new HttpError(429, 'Too many failed logins. Try again in 15 minutes.');
   const { username, password } = ctx.body;
+  loginLimit.check(ip, username);
   const u = get('SELECT * FROM users WHERE username=?', String(username || ''));
   if (!u || !verifyPassword(password || '', u.password_hash)) {
-    const cur = f && f.until > Date.now() ? f : { count: 0 };
-    loginFailures.set(ip, { count: cur.count + 1, until: Date.now() + 15 * 60000 });
+    loginLimit.fail(ip, username);
     audit(String(username || '?'), 'login.failed', ip);
     throw new HttpError(401, 'Invalid username or password');
   }
   if (u.disabled) { audit(u.username, 'login.disabled', ip); throw new HttpError(403, 'This account is disabled'); }
-  loginFailures.delete(ip);
+  loginLimit.ok(ip, username);
   // two-factor: the password only earns a 5-minute ticket for the code step
   if (u.totp_on) {
     const ticket = randHex(32);

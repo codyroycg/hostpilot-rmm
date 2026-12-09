@@ -1,6 +1,6 @@
 // End-user self-service portal (/portal): contacts with portal access sign in with their email and see their
 // devices and tickets, open new tickets and reply. Contacts with "sees everything" see their whole company.
-import { route, clientIp } from './router.js';
+import { route, clientIp, signinLimiter } from './router.js';
 import { all, get, run, audit, getSettings } from './db.js';
 import { HttpError, randHex, sha256, verifyPassword, hashPassword } from './util.js';
 import { isPolling } from './jobs.js';
@@ -9,7 +9,7 @@ import { deviceAgent } from './chat.js';
 
 const COOKIE = 'hp_portal';
 const TTL = 8 * 3600 * 1000;
-const failures = new Map();
+const failures = signinLimiter();
 
 function cookie(req) {
   for (const part of String(req.headers.cookie || '').split(';')) {
@@ -53,17 +53,15 @@ const publicTicket = (t) => ({
 route('POST', '/api/portal/login', (ctx) => {
   enabled();
   const ip = clientIp(ctx.req);
-  const f = failures.get(ip);
-  if (f && f.count >= 8 && f.until > Date.now()) throw new HttpError(429, 'Too many failed sign-ins. Try again in 15 minutes.');
   const email = String(ctx.body.email || '').trim();
+  failures.check(ip, email);
   const c = email && get('SELECT * FROM contacts WHERE lower(email)=lower(?) AND portal_hash IS NOT NULL', email);
   if (!c || !verifyPassword(String(ctx.body.password || ''), c.portal_hash)) {
-    const cur = f && f.until > Date.now() ? f : { count: 0 };
-    failures.set(ip, { count: cur.count + 1, until: Date.now() + 15 * 60000 });
+    failures.fail(ip, email);
     audit(`portal:${email || '?'}`, 'portal.login.failed', ip);
     throw new HttpError(401, 'Wrong email or password');
   }
-  failures.delete(ip);
+  failures.ok(ip, email);
   const tok = randHex(32);
   run('INSERT INTO portal_sessions(token_hash, contact_id, expires_at) VALUES(?,?,?)', sha256(tok), c.id, Date.now() + TTL);
   run('UPDATE contacts SET portal_login=? WHERE id=?', Date.now(), c.id);

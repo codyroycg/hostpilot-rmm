@@ -63,12 +63,38 @@ export function sendText(res, status, text, type = 'text/plain; charset=utf-8') 
   res.end(buf);
 }
 
+const IP_RE = /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-f:]+(%\w+)?)$/i;
+// The visitor's address. Anyone can send their own X-Forwarded-For, and proxies append to it, so only the
+// last entry (added by the proxy in front of us) is trusted, never the first. Cloudflare (including
+// Cloudflare Tunnel) puts the real visitor address in CF-Connecting-IP, which it always overwrites.
 export function clientIp(req) {
   if (process.env.TRUST_PROXY !== 'false') {
-    const xff = req.headers['x-forwarded-for'];
-    if (xff) return String(xff).split(',')[0].trim();
+    const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (IP_RE.test(cf)) return cf;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const last = xff[xff.length - 1];
+    if (last && IP_RE.test(last)) return last.replace(/^::ffff:/, '');
   }
   return (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+}
+
+// Failed sign-in limits: per address (8 in 15 minutes) and per account (20 in 15 minutes, so guessing one
+// account's password from many addresses is limited too).
+export function signinLimiter({ perIp = 8, perAccount = 20, minutes = 15, message = 'Too many failed sign-ins. Try again in 15 minutes.' } = {}) {
+  const ips = new Map(), accounts = new Map();
+  const ms = minutes * 60000;
+  const over = (m, k, n) => { const f = m.get(k); return !!f && f.until > Date.now() && f.count >= n; };
+  const bump = (m, k) => {
+    const f = m.get(k), now = Date.now();
+    m.set(k, { count: (f && f.until > now ? f.count : 0) + 1, until: now + ms });
+    if (m.size > 5000) for (const [key, v] of m) if (v.until < now) m.delete(key);
+  };
+  const acct = (a) => String(a || '').trim().toLowerCase();
+  return {
+    check(ip, account) { if (over(ips, ip, perIp) || (acct(account) && over(accounts, acct(account), perAccount))) throw new HttpError(429, message); },
+    fail(ip, account) { bump(ips, ip); if (acct(account)) bump(accounts, acct(account)); },
+    ok(ip, account) { ips.delete(ip); accounts.delete(acct(account)); },
+  };
 }
 
 // The address agents are installed with and download links point to. In order: Settings → Server address,
