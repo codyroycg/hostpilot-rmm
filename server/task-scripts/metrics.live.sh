@@ -17,6 +17,26 @@ net_bytes() {
   if [ "$hw" -gt 0 ]; then echo "$hr $ht"; else echo "$r $t"; fi
 }
 
+# one line per interface for the Network tab (raw counters; the server works out the rates):
+# "if<TAB>name<TAB>up<TAB>speed bit/s<TAB>rxB<TAB>txB<TAB>rxPkt<TAB>txPkt<TAB>rxErr<TAB>txErr<TAB>rxDrop<TAB>txDrop<TAB>description"
+# Docker veth pairs are left out (a busy host has dozens of them).
+if_lines() {
+  local d n st c up sp k v vals
+  for d in /sys/class/net/*; do
+    n="${d##*/}"
+    case "$n" in lo|veth*) continue ;; esac
+    st=""; read -r st 2>/dev/null < "$d/operstate"
+    c=0; read -r c 2>/dev/null < "$d/carrier"
+    up=0; { [ "$st" = up ] || { [ "$st" = unknown ] && [ "$c" = 1 ]; }; } && up=1
+    sp=0; read -r sp 2>/dev/null < "$d/speed"; case "$sp" in ''|-*|*[!0-9]*) sp=0 ;; esac
+    vals=""
+    for k in rx_bytes tx_bytes rx_packets tx_packets rx_errors tx_errors rx_dropped tx_dropped; do
+      v=-; read -r v 2>/dev/null < "$d/statistics/$k"; vals="$vals"$'\t'"${v:--}"
+    done
+    printf 'if\t%s\t%s\t%s%s\t\n' "$n" "$up" "$((sp * 1000000))" "$vals"
+  done
+}
+
 # per logical CPU: "cpuN total idle"
 core_stats() { awk '/^cpu[0-9]+ /{ printf "%s %.0f %.0f\n", $1, $2+$3+$4+$5+$6+$7+$8+$9, $5+$6 }' /proc/stat; }
 
@@ -65,7 +85,9 @@ while [ "$(date +%s)" -lt "$end" ] && [ "$fails" -lt 5 ]; do
   prev_rx=$rx; prev_tx=$tx; prev_ns=$now_ns
   [ -n "$rates" ] || rates="- -"
   freqs="$(cpu_freqs)"; [ -n "$freqs" ] || freqs="- -"
-  if r=$(curl -fsS -m 10 -X POST -H 'Content-Type: text/plain' --data "$cpu $mem $disk $rates $cores $freqs" "$url" 2>/dev/null); then
+  body="$cpu $mem $disk $rates $cores $freqs
+$(if_lines)"
+  if r=$(curl -fsS -m 10 -X POST -H 'Content-Type: text/plain' --data-binary "$body" "$url" 2>/dev/null); then
     fails=0
     [ "$r" = "stop" ] && break
   else

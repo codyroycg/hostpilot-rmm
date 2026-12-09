@@ -4,6 +4,7 @@
 $ErrorActionPreference = 'Continue'
 $url = "$HP$($A['url'])"
 $wc = New-Object Net.WebClient
+$wc.Encoding = [Text.Encoding]::UTF8  # adapter names can be non-ASCII
 $fails = 0
 $deadline = (Get-Date).AddMinutes(55)
 # network traffic: physical adapters (VPN traffic would otherwise be counted twice); fall back to all
@@ -18,6 +19,25 @@ function Get-NetBytes {
         try { $s = $n.GetIPStatistics(); $r += $s.BytesReceived; $t += $s.BytesSent } catch {}
     }
     @($r, $t, [Diagnostics.Stopwatch]::GetTimestamp())
+}
+# one line per interface for the Network tab (raw counters; the server works out the rates):
+# "if<TAB>name<TAB>up<TAB>speed bit/s<TAB>rxB<TAB>txB<TAB>rxPkt<TAB>txPkt<TAB>rxErr<TAB>txErr<TAB>rxDrop<TAB>txDrop<TAB>description"
+function Get-IfLines {
+    $out = New-Object Text.StringBuilder
+    $clean = { param($s) ([string]$s) -replace '[\t\r\n]', ' ' }
+    foreach ($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ([string]$n.NetworkInterfaceType -in 'Loopback', 'Tunnel') { continue }
+        try {
+            $s = $n.GetIPStatistics()
+            $up = if ([string]$n.OperationalStatus -eq 'Up') { 1 } else { 0 }
+            $speed = if ($up -and $n.Speed -gt 0) { $n.Speed } else { 0 }
+            $vals = @($s.BytesReceived, $s.BytesSent, ($s.UnicastPacketsReceived + $s.NonUnicastPacketsReceived),
+                ($s.UnicastPacketsSent + $s.NonUnicastPacketsSent), $s.IncomingPacketsWithErrors, $s.OutgoingPacketsWithErrors,
+                $s.IncomingPacketsDiscarded, $s.OutgoingPacketsDiscarded) | ForEach-Object { [string]$_ }
+            [void]$out.Append("`nif`t$(& $clean $n.Name)`t$up`t$speed`t$($vals -join "`t")`t$(& $clean $n.Description)")
+        } catch {}
+    }
+    $out.ToString()
 }
 $prevNet = Get-NetBytes
 while ((Get-Date) -lt $deadline -and $fails -lt 5) {
@@ -55,7 +75,7 @@ while ((Get-Date) -lt $deadline -and $fails -lt 5) {
             ForEach-Object { (1 - $_.FreeSpace / $_.Size) * 100 } | Measure-Object -Maximum).Maximum
         if ($null -eq $disk) { $disk = 0 }  # an empty field would shift the ones after it
         $line = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} {1} {2:0.0} {3} {4} {5} {6} {7}', $cpu, $mem, $disk, $rxr, $txr, $cores, $freq, $cfreq)
-        $r = $wc.UploadString($url, 'POST', $line)
+        $r = $wc.UploadString($url, 'POST', $line + (Get-IfLines))
         $fails = 0
         if ($r.Trim() -eq 'stop') { break }
     } catch { $fails++ }

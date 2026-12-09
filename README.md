@@ -199,6 +199,19 @@ These features are server-side PowerShell/bash templates in `server/task-scripts
 
 File transfers go through the server. The device PUTs a file to a one-time URL and the browser downloads it, or the other way round. Files are staged in `/data/transfers` for at most 2 hours, with a 4 GB limit per file.
 
+### Live network monitoring (Network tab)
+
+The **Network** tab on a device page is a live dashboard for every network interface: Windows, Linux, macOS, pfSense and BusyBox. Android phones don't have it.
+
+- **Tiles for the chosen interface:** current download and upload, availability (how much of the window the link was up), and packet loss (errors and drops as a share of packets). Two more tiles show how many interfaces are connected and the date and time.
+- **Status tiles:** one per interface. Green is up. Orange means errors, drops, or more than 80% of link speed. Red means it went down while you were watching. Grey means down or no link. Click a tile, a table row or the drop-down to switch the charts to that interface. pfSense tiles show the interface's name (WAN, LAN, …).
+- **Charts:** in and out traffic and packets per second for the chosen interface, with the average as an orange line. Hover over a chart to see the values at that moment. A further chart shows total download and upload across the physical adapters.
+- **Table:** every interface with its IP addresses, current rates, peak rates, errors and drops in the window, and totals since the interface came up.
+- **Time window:** pick the last 2, 5, 15 or 30 minutes. Data is collected only while someone has the tab (or the overview's live chart) open. It's kept in the server's memory, not the database, so a server restart clears it.
+- **Hidden interfaces:** interfaces that are down and have had no traffic are hidden unless you tick **Show inactive**. Examples are unused VPN and TAP adapters. Docker `veth` pairs and loopback are never shown.
+
+It uses the same 2-second live sampler as the overview (`server/task-scripts/metrics.live.*`). Each sample now also carries every interface's raw counters, and the server works out the rates. Linux doesn't report drops for all drivers. macOS doesn't report drops at all. Link speed isn't known for Wi-Fi on Linux, or for VPN and virtual adapters.
+
 ### Network connection monitor
 
 A sampler job (`server/task-scripts/netconn.watch.*`) lists the device's TCP sockets every 2 seconds and posts only the changes to `/api/netmon/<device>`; the server writes one row per connection to the `net_conns` table.

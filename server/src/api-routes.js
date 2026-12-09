@@ -6,7 +6,7 @@ import { queueJobs, isPolling, waitForJob } from './jobs.js';
 import { AGENT_VERSIONS, ANDROID_AGENT } from './agent-routes.js';
 import { createRemoteSession } from './remote.js';
 import { createTerminalSession } from './terminal.js';
-import { startLive, readLive } from './live.js';
+import { startLive, readLive, readLiveNet } from './live.js';
 import { normalizeCidr, presentNetDevice, NET_TYPES } from './netmap.js';
 import { ruleCatalog, cleanPolicy, policyTargets } from './policies.js';
 import { runPolicy, queueRoleDetect, checkWarranty } from './tasks.js';
@@ -1657,6 +1657,8 @@ route('POST', '/api/agents/:id/live', (ctx) => {
 });
 
 route('GET', '/api/agents/:id/live', (ctx) => { need(ctx); return readLive(ctx.params.id); });
+// Network tab: per-interface live rates; ?since=<ms> returns only newer samples
+route('GET', '/api/agents/:id/live/net', (ctx) => { need(ctx); return readLiveNet(ctx.params.id, ctx.query.get('since')); });
 
 // ---------- terminal (Linux) ----------
 

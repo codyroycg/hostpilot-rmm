@@ -1751,8 +1751,8 @@ async function pageDevice(view, id, tab = 'overview') {
   const win = a.platform === 'windows';
   if (a.platform === 'android') return pageAndroid(view, a, tab);
   // pfSense / BusyBox run the small POSIX agent: inventory, monitoring, sh scripts and restart, but no file browser, terminal or task manager
-  const tabs = isAppliance(a) ? [['overview', 'Overview'], ['terminal', 'Run command'], ['software', 'Packages'], ['history', 'History'], ['jobs', 'Script history'],
-    ['alerts', 'Alerts'], ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']] : [['overview', 'Overview'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
+  const tabs = isAppliance(a) ? [['overview', 'Overview'], ['network', 'Network'], ['terminal', 'Run command'], ['software', 'Packages'], ['history', 'History'], ['jobs', 'Script history'],
+    ['alerts', 'Alerts'], ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']] : [['overview', 'Overview'], ['network', 'Network'], ['terminal', 'Run command'], ['files', 'Files'], ['tasks', 'Task manager'], ['connections', 'Connections'], ...(win ? [['registry', 'Registry']] : []),
     ['updates', 'Updates'], ['software', 'Software'], ['users', 'Users'], ['hardware', 'Hardware'], ['firewall', 'Firewall'], ['compliance', 'Compliance'],
     ...(win || a.platform === 'linux' ? [['chat', 'Chat']] : []), ...(win ? [['screenshots', 'Screenshots']] : []), ['history', 'History'], ['jobs', 'Script history'], ['alerts', 'Alerts'],
     ['tickets', 'Tickets'], ['docs', 'Docs'], ['settings', 'Settings']].filter(([k]) => k !== 'files' || allowed('files'));
@@ -1775,7 +1775,7 @@ async function pageDevice(view, id, tab = 'overview') {
     <div id="tab"></div>`;
   const el = $('#tab');
   const fn = {
-    overview: devOverview, terminal: devTerminal, files: devFiles, updates: devUpdates, software: devSoftware, users: devUsers,
+    overview: devOverview, network: devNetwork, terminal: devTerminal, files: devFiles, updates: devUpdates, software: devSoftware, users: devUsers,
     hardware: devHardware, firewall: devFirewall, tasks: devTaskManager, connections: devConnections, registry: devRegistry, compliance: devCompliance, chat: devChat,
     jobs: devJobs, alerts: devAlerts, settings: devSettings, history: devHistory, screenshots: devScreenshots, tickets: devTickets, docs: devDocs,
   }[tab] || devOverview;
@@ -2090,6 +2090,299 @@ function ifaceTable(list) {
       <td class="mono small">${esc(i.mac) || '<span class="muted">—</span>'}</td>
       <td class="mono small">${i.ips.map(esc).join('<br>') || '<span class="muted">—</span>'}</td></tr>`).join('')}
   </tbody></table></div>`;
+}
+
+// ---------------- Network tab: live monitoring of each network interface ----------------
+// The device's 2-second live sampler (the same one the overview uses) also sends every interface's counters;
+// the server turns them into rates. This page keeps its own buffer (up to 30 minutes) and asks only for newer samples.
+const ND_RANGES = [[2, 'Last 2 minutes'], [5, 'Last 5 minutes'], [15, 'Last 15 minutes'], [30, 'Last 30 minutes']];
+/** bits/s → ['12.4', 'Mbps'] */
+function ndRate(bps) {
+  if (bps == null || !Number.isFinite(bps)) return ['—', ''];
+  const u = ['bps', 'Kbps', 'Mbps', 'Gbps', 'Tbps'];
+  let i = 0;
+  while (bps >= 1000 && i < u.length - 1) { bps /= 1000; i++; }
+  return [i === 0 || bps >= 100 ? bps.toFixed(0) : bps >= 10 ? bps.toFixed(1) : bps.toFixed(2), u[i]];
+}
+const ndBits = (bps) => ndRate(bps).join(' ');
+/** short axis numbers: 1.5K, 12M, 3G */
+function ndShort(v) {
+  const u = ['', 'K', 'M', 'G', 'T'];
+  let i = 0;
+  while (Math.abs(v) >= 1000 && i < u.length - 1) { v /= 1000; i++; }
+  return `${v >= 10 || v === 0 || Number.isInteger(v) ? Math.round(v) : v.toFixed(1)}${u[i]}`;
+}
+const ndPps = (v) => (v == null ? '—' : v >= 1000 ? ndShort(v) : v >= 10 ? Math.round(v) : v.toFixed(1));
+const ndNice = (v) => { const p = 10 ** Math.floor(Math.log10(v)); const m = v / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; };
+const ndTime = (ts, span) => new Date(ts).toLocaleTimeString([], span <= 2 * 60000 ? { hour: '2-digit', minute: '2-digit', second: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
+const ND_GEOM = { W: 560, L: 52, R: 12, T: 12, B: 24 };
+
+/** Line/area chart in the NOC dashboard style. rows: [{ts, v: [..per series]}]; series: [{label, color, area}] */
+function ndChart(rows, o) {
+  const { W, L, R, T, B } = ND_GEOM, H = o.h || 200, pw = W - L - R, ph = H - T - B;
+  const vals = rows.flatMap((r) => r.v).filter((v) => v != null);
+  if (!vals.length) return `<div class="nd-empty">${o.empty || 'Waiting for data…'}</div>`;
+  const max = ndNice(Math.max(...vals, o.minMax || 1));
+  const x = (ts) => (L + ((ts - o.from) / (o.to - o.from)) * pw).toFixed(1);
+  const y = (v) => (T + ph - (Math.min(v, max) / max) * ph).toFixed(1);
+  let g = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = (max * i) / 4, yy = y(v);
+    g += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="${i ? '#353b46' : '#4a5160'}" ${i ? 'stroke-dasharray="2 3"' : ''}/>`;
+    if (i) g += `<text x="${L - 6}" y="${Number(yy) + 4}" text-anchor="end">${o.fmtY(v)}</text>`;
+  }
+  for (let i = 0; i <= 4; i++) {
+    const ts = o.from + ((o.to - o.from) * i) / 4;
+    g += `<text x="${x(ts)}" y="${H - 5}" text-anchor="${i === 0 ? 'start' : i === 4 ? 'end' : 'middle'}">${ndTime(ts, o.to - o.from)}</text>`;
+  }
+  g += `<text transform="translate(11 ${T + ph / 2}) rotate(-90)" text-anchor="middle" style="font-size:11px">${o.yLabel}</text>`;
+  // one path per run of samples; a gap of more than 3 sample intervals breaks the line
+  o.series.forEach((s, k) => {
+    let d = '', fill = '', run = [];
+    const flush = () => {
+      if (!run.length) return;
+      d += run.map(([px, py], j) => `${j ? 'L' : 'M'}${px} ${py}`).join('');
+      if (s.area) fill += `M${run[0][0]} ${T + ph}` + run.map(([px, py]) => `L${px} ${py}`).join('') + `L${run[run.length - 1][0]} ${T + ph}Z`;
+      run = [];
+    };
+    let prevTs = 0;
+    for (const r of rows) {
+      const v = r.v[k];
+      if (v == null || (prevTs && r.ts - prevTs > 7000)) flush();
+      if (v != null) run.push([x(r.ts), y(v)]);
+      prevTs = r.ts;
+    }
+    flush();
+    if (fill) g += `<path d="${fill}" fill="${s.color}" fill-opacity="${s.opacity ?? 0.75}" stroke="none"/>`;
+    if (d && !s.area) g += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6" stroke-linejoin="round"/>`;
+  });
+  if (o.avg) {
+    const av = rows.map((r) => r.v[0]).filter((v) => v != null);
+    const m = av.reduce((p, c) => p + c, 0) / (av.length || 1);
+    g += `<line x1="${L}" x2="${W - R}" y1="${y(m)}" y2="${y(m)}" stroke="#e8892b" stroke-width="1.4"><title>Average ${o.fmtTip(m)}</title></line>`;
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${g}</svg>`;
+}
+
+async function devNetwork(el, a) {
+  const inv = new Map((a.net_ifaces || []).map((i) => [i.name, i]));
+  if (!a.online) {
+    el.innerHTML = `<div class="nd"><div class="nd-msg">${esc(a.hostname)} is offline. Live network monitoring starts when it's back online.</div></div>
+      <div class="card" style="margin-top:12px"><h3>Interfaces (last inventory)</h3>${ifaceTable(a.net_ifaces)}</div>`;
+    return;
+  }
+  let selName = localStorage.getItem(`hp-net-if-${a.id}`) || '';
+  let picked = !!selName; // chosen by the user (now or on an earlier visit)
+  let mins = Number(localStorage.getItem('hp-net-range')) || 5;
+  if (!ND_RANGES.some(([m]) => m === mins)) mins = 5;
+  let showIdle = localStorage.getItem('hp-net-idle') === '1';
+  const buf = [];
+  let meta = {}, lastTs = 0, lastStart = 0, skew = 0, startErr = '', optKey = '', polls = 0;
+  const charts = {};   // chart id -> what the hover tooltip needs
+  const mouse = {};    // chart id -> last mouse x (0..1) while hovering
+  const chartBox = (id, title) => `<div class="nd-panel nd-span2"><h4 id="nd-h-${id}">${title}</h4>
+    <div class="nd-chart" data-c="${id}"><div class="nd-svg"><div class="nd-empty">Waiting for data…</div></div><div class="nd-cur hidden"></div><div class="nd-tip hidden"></div></div></div>`;
+  const tile = (id) => `<div class="nd-panel nd-tile" id="nd-k-${id}"><h4>&nbsp;</h4></div>`;
+  el.innerHTML = `<div class="nd" id="nd-root">
+    <div class="nd-bar">
+      <select id="nd-if" title="Interface shown in the tiles and charts"><option>Loading interfaces…</option></select>
+      <span class="nd-upd" id="nd-upd">Starting live monitoring on the device…</span>
+      <span class="nd-spacer"></span>
+      <label class="nd-chk"><input type="checkbox" id="nd-idle" ${showIdle ? 'checked' : ''}> Show inactive <span id="nd-idle-n"></span></label>
+      <select id="nd-range">${ND_RANGES.map(([m, l]) => `<option value="${m}"${m === mins ? ' selected' : ''}>${l}</option>`).join('')}</select>
+    </div>
+    <div class="nd-grid">
+      ${tile('rx')}${tile('tx')}${tile('avail')}${tile('loss')}${tile('count')}
+      <div class="nd-panel nd-tile nd-clock" id="nd-k-clock"><h4>Date &amp; Time</h4></div>
+      <div class="nd-panel nd-span2"><h4>Current status of all interfaces <span class="nd-live">Live</span></h4><div class="nd-tiles" id="nd-tiles"></div>
+        <div class="nd-legend"><span><i style="background:#3ccf6e"></i>Up</span><span><i style="background:#f08a3a"></i>Errors, drops or &gt;80% busy</span>
+          <span><i style="background:#ea5a44"></i>Went down</span><span><i style="background:#c8cbd0"></i>Down / no link</span></div></div>
+      ${chartBox('in', 'In traffic')}${chartBox('out', 'Out traffic')}
+      <div class="nd-panel nd-span2"><h4>Total traffic · physical interfaces</h4>
+        <div class="nd-chart" data-c="total"><div class="nd-svg"><div class="nd-empty">Waiting for data…</div></div><div class="nd-cur hidden"></div><div class="nd-tip hidden"></div></div>
+        <div class="nd-legend"><span><i style="background:#2a9d80"></i>Download (bits/sec)</span><span><i style="background:#3fc6e0"></i>Upload (bits/sec)</span></div></div>
+      ${chartBox('prx', 'Packets received')}${chartBox('ptx', 'Packets sent')}
+      <div class="nd-panel nd-span6"><h4>All interfaces</h4><div class="table-wrap" id="nd-table"></div></div>
+    </div></div>`;
+
+  const pick = (name) => { selName = name; picked = true; localStorage.setItem(`hp-net-if-${a.id}`, name); render(); };
+  $('#nd-if').addEventListener('change', (e) => pick(e.target.value));
+  $('#nd-range').addEventListener('change', (e) => { mins = Number(e.target.value); localStorage.setItem('hp-net-range', String(mins)); render(); });
+  $('#nd-idle').addEventListener('change', (e) => { showIdle = e.target.checked; localStorage.setItem('hp-net-idle', showIdle ? '1' : '0'); render(); });
+  $('#nd-root').addEventListener('click', (e) => { const t = e.target.closest('[data-if]'); if (t) pick(t.dataset.if); });
+
+  // hover: a cursor line and the values at the nearest sample
+  const showTip = (id) => {
+    const box = $(`#nd-root .nd-chart[data-c="${id}"]`), c = charts[id], fx = mouse[id];
+    if (!box) return;
+    const tip = box.querySelector('.nd-tip'), cur = box.querySelector('.nd-cur');
+    if (fx == null || !c || !c.rows.length) { tip.classList.add('hidden'); cur.classList.add('hidden'); return; }
+    const { W, L, R, T, B } = ND_GEOM, svg = box.querySelector('svg');
+    if (!svg) return;
+    const ts = c.from + ((fx * W - L) / (W - L - R)) * (c.to - c.from);
+    let best = null;
+    for (const r of c.rows) if (r.v.some((v) => v != null) && (!best || Math.abs(r.ts - ts) < Math.abs(best.ts - ts))) best = r;
+    if (!best || Math.abs(best.ts - ts) > 8000) { tip.classList.add('hidden'); cur.classList.add('hidden'); return; }
+    const scale = svg.clientWidth / W, px = (L + ((best.ts - c.from) / (c.to - c.from)) * (W - L - R)) * scale;
+    cur.style.cssText = `position:absolute;left:${px}px;top:${T * scale}px;height:${(svg.clientHeight - (T + B) * scale)}px;width:1px;background:rgba(255,255,255,.4);pointer-events:none`;
+    cur.classList.remove('hidden');
+    tip.innerHTML = `<div class="t">${new Date(best.ts).toLocaleTimeString()}</div>${c.series.map((s, k) => `<div><span class="nd-dot" style="background:${s.color}"></span>${s.label}: <b>${c.fmt(best.v[k])}</b></div>`).join('')}`;
+    tip.classList.remove('hidden');
+    const tw = tip.offsetWidth;
+    tip.style.left = `${px + 12 + tw > svg.clientWidth ? px - tw - 12 : px + 12}px`;
+    tip.style.top = `${T * scale}px`;
+  };
+  $('#nd-root').addEventListener('mousemove', (e) => {
+    const box = e.target.closest('.nd-chart');
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    mouse[box.dataset.c] = (e.clientX - rect.left) / rect.width;
+    showTip(box.dataset.c);
+  });
+  $('#nd-root').addEventListener('mouseout', (e) => {
+    const box = e.target.closest('.nd-chart');
+    if (box && !box.contains(e.relatedTarget)) { delete mouse[box.dataset.c]; showTip(box.dataset.c); }
+  });
+
+  const drawChart = (id, rows, o) => {
+    const box = $(`#nd-root .nd-chart[data-c="${id}"] .nd-svg`);
+    if (!box) return;
+    charts[id] = { rows, from: o.from, to: o.to, series: o.series, fmt: o.fmtTip };
+    box.innerHTML = ndChart(rows, o);
+    showTip(id);
+  };
+  const setTile = (id, html) => { const t = $(`#nd-k-${id}`); if (t) t.innerHTML = html; };
+
+  function render() {
+    if (!$('#nd-root')) return;
+    const now = Date.now() + skew, from = now - mins * 60000;
+    const rows = buf.filter((s) => s.ts >= from);
+    // per-interface statistics over the selected window
+    const st = {};
+    let prevTs = 0;
+    for (const s of rows) {
+      const dt = prevTs ? Math.min((s.ts - prevTs) / 1000, 10) : 2;
+      prevTs = s.ts;
+      for (const i of s.ifs || []) {
+        const x = (st[i.n] ||= { n: i.n, samples: 0, upN: 0, rx: 0, tx: 0, pk: 0, err: 0, drop: 0, peakRx: 0, peakTx: 0, last: null });
+        x.samples++; x.upN += i.up; x.last = i;
+        x.rx += (i.rx || 0) * dt; x.tx += (i.tx || 0) * dt; x.pk += ((i.rp || 0) + (i.tp || 0)) * dt;
+        x.err += ((i.re || 0) + (i.te || 0)) * dt; x.drop += ((i.rd || 0) + (i.td || 0)) * dt;
+        x.peakRx = Math.max(x.peakRx, i.rx || 0); x.peakTx = Math.max(x.peakTx, i.tx || 0);
+      }
+    }
+    const all = Object.keys(meta).map((n) => {
+      const m = meta[n], x = st[n] || { n, samples: 0, upN: 0, rx: 0, tx: 0, pk: 0, err: 0, drop: 0, peakRx: 0, peakTx: 0, last: null };
+      const busy = m.speed && x.last ? Math.max(x.last.rx || 0, x.last.tx || 0) * 8 / m.speed : 0;
+      const status = !m.up ? (x.upN > 0 ? 'bad' : 'down') : (x.err + x.drop >= 1 || busy > 0.8 ? 'warn' : 'up');
+      return { ...x, ...m, name: n, busy, status, idle: !m.up && x.rx + x.tx === 0 && x.upN === 0 };
+    }).sort((p, q) => q.up - p.up || (q.rx + q.tx) - (p.rx + p.tx) || p.name.localeCompare(q.name));
+    const list = all.filter((i) => showIdle || !i.idle || i.name === selName);
+    const hidden = all.length - list.length;
+    $('#nd-idle-n').textContent = hidden ? `(${hidden} hidden)` : '';
+    // until someone picks one, follow the busiest interface (the first samples have no rates yet, so wait for traffic)
+    if (!list.some((i) => i.name === selName) || (!picked && !(list.find((i) => i.name === selName)?.rx > 0))) selName = list[0]?.name || '';
+    const sel = list.find((i) => i.name === selName);
+
+    // toolbar: interface picker (rebuilt only when the list changes, so an open dropdown isn't disturbed) and freshness
+    const key = list.map((i) => i.name).join('\n');
+    const pickEl = $('#nd-if');
+    if (key !== optKey) {
+      optKey = key;
+      pickEl.innerHTML = list.length ? list.map((i) => `<option value="${esc(i.name)}">${esc(i.name)}${i.desc && i.desc !== i.name ? ` — ${esc(i.desc)}` : ''}</option>`).join('') : '<option>No interfaces yet</option>';
+    }
+    if (sel) pickEl.value = sel.name;
+    const ago = lastTs ? Math.max(0, Math.round((now - lastTs) / 1000)) : null;
+    $('#nd-upd').innerHTML = startErr && !lastTs ? esc(startErr)
+      : ago == null ? 'Starting live monitoring on the device… (usually a few seconds)'
+      : ago > 10 ? `<span style="color:#e8892b">Live data paused</span> · last updated <b>${ago} seconds</b> ago`
+      : `<span class="nd-live">Live</span> &nbsp;Last updated <b>${ago <= 1 ? 'just now' : `${ago} seconds ago`}</b> · a sample every 2 seconds`;
+
+    // KPI tiles for the selected interface
+    const head = (t) => `<h4 title="${esc(t)}">${esc(t)}</h4>`;
+    if (sel) {
+      const [rv, ru] = ndRate(sel.last?.rx != null ? sel.last.rx * 8 : null), [tv, tu] = ndRate(sel.last?.tx != null ? sel.last.tx * 8 : null);
+      setTile('rx', `${head(sel.name)}<div class="lbl">Download</div><div class="big">${rv}<small>${ru}</small></div><div class="foot">Peak ${ndBits(sel.peakRx * 8)}</div>`);
+      setTile('tx', `${head(sel.name)}<div class="lbl">Upload</div><div class="big">${tv}<small>${tu}</small></div><div class="foot">Peak ${ndBits(sel.peakTx * 8)}</div>`);
+      const avail = sel.samples ? (sel.upN / sel.samples) * 100 : (sel.up ? 100 : 0);
+      setTile('avail', `${head(sel.name)}<div class="lbl">Availability</div><div class="big ${avail >= 99.9 ? 'ok' : avail >= 90 ? 'warn' : 'bad'}">${avail >= 99.95 || avail === 0 ? Math.round(avail) : avail.toFixed(1)}<small>%</small></div>
+        <div class="foot">${sel.up ? `Link up${sel.speed ? ` · ${fmtBits(sel.speed)}` : ''}` : 'Link down'}</div>`);
+      const loss = sel.pk ? ((sel.err + sel.drop) / sel.pk) * 100 : 0;
+      setTile('loss', `${head(sel.name)}<div class="lbl">Packet loss</div><div class="big ${loss === 0 ? '' : loss < 1 ? 'warn' : 'bad'}">${loss === 0 ? '0' : loss < 0.01 ? '<0.01' : loss < 10 ? loss.toFixed(2) : Math.round(loss)}<small>%</small></div>
+        <div class="foot">${Math.round(sel.err)} errors · ${Math.round(sel.drop)} drops</div>`);
+    } else {
+      for (const k of ['rx', 'tx', 'avail', 'loss']) setTile(k, `<h4>&nbsp;</h4><div class="lbl">${{ rx: 'Download', tx: 'Upload', avail: 'Availability', loss: 'Packet loss' }[k]}</div><div class="big" style="color:#8d96a5">—</div>`);
+    }
+    const upN = all.filter((i) => i.up).length;
+    setTile('count', `<h4>${esc(a.hostname)}</h4><div class="lbl">Connected</div><div class="big">${all.length ? upN : '—'}</div><div class="foot">of ${all.length} interface${all.length === 1 ? '' : 's'}</div>`);
+    const d = new Date(), off = -d.getTimezoneOffset();
+    const tzName = new Intl.DateTimeFormat([], { timeZoneName: 'short' }).formatToParts(d).find((p) => p.type === 'timeZoneName')?.value || '';
+    setTile('clock', `<h4>Date &amp; Time</h4><div class="big">${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+      <div class="tz">(GMT${off < 0 ? '-' : '+'}${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}:${String(Math.abs(off) % 60).padStart(2, '0')}) ${esc(tzName)}</div>
+      <div class="day">${d.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}</div>`);
+
+    // status tiles
+    $('#nd-tiles').innerHTML = list.length ? list.map((i) => `<div class="nd-if ${i.status}${i.name === selName ? ' sel' : ''}" data-if="${esc(i.name)}"
+        title="${esc(`${i.name}${i.desc ? ` (${i.desc})` : ''}\n${i.up ? `Up${i.speed ? `, ${fmtBits(i.speed)}` : ''}` : 'Down'}\n↓ ${ndBits(i.last?.rx != null ? i.last.rx * 8 : null)}  ↑ ${ndBits(i.last?.tx != null ? i.last.tx * 8 : null)}${i.err + i.drop >= 1 ? `\n${Math.round(i.err)} errors, ${Math.round(i.drop)} drops in this window` : ''}`)}">${
+        // pfSense names its interfaces (WAN, LAN, …): show that above the device name
+        isAppliance(a) && i.desc && i.desc.length <= 14 ? `${esc(i.desc)}<br>${esc(i.name)}` : esc(i.name.length > 18 ? `${i.name.slice(0, 17)}…` : i.name)}</div>`).join('')
+      : `<div class="nd-empty" style="padding:20px 0">${lastTs ? 'Waiting for interface data…' : 'Waiting for the device…'}</div>`;
+
+    // charts
+    const lbl = sel ? esc(sel.name) : '—';
+    $('#nd-h-in').innerHTML = `In traffic of ${lbl}`; $('#nd-h-out').innerHTML = `Out traffic of ${lbl}`;
+    $('#nd-h-prx').innerHTML = `Packets received of ${lbl}`; $('#nd-h-ptx').innerHTML = `Packets sent of ${lbl}`;
+    const pickIf = (s) => (s.ifs || []).find((i) => i.n === selName);
+    const series = (k, mul = 1) => rows.map((s) => { const i = pickIf(s); return { ts: s.ts, v: [i && i[k] != null ? i[k] * mul : null] }; });
+    const base = { from, to: now, avg: true, empty: lastTs ? 'Collecting samples…' : 'Waiting for the device…' };
+    const bitsOpt = { ...base, yLabel: 'bits/sec', fmtY: ndShort, fmtTip: ndBits };
+    const pktOpt = { ...base, yLabel: 'packets/sec', fmtY: ndShort, fmtTip: (v) => `${ndPps(v)} /s` };
+    drawChart('in', series('rx', 8), { ...bitsOpt, series: [{ label: 'In', color: '#3fc6e0' }] });
+    drawChart('out', series('tx', 8), { ...bitsOpt, series: [{ label: 'Out', color: '#3fc6e0' }] });
+    drawChart('prx', series('rp'), { ...pktOpt, series: [{ label: 'Received', color: '#3fc6e0' }] });
+    drawChart('ptx', series('tp'), { ...pktOpt, series: [{ label: 'Sent', color: '#3fc6e0' }] });
+    drawChart('total', rows.map((s) => ({ ts: s.ts, v: [s.rx != null ? s.rx * 8 : null, s.tx != null ? s.tx * 8 : null] })),
+      { ...bitsOpt, avg: false, series: [{ label: 'Download', color: '#2a9d80', area: true, opacity: 0.85 }, { label: 'Upload', color: '#3fc6e0', area: true, opacity: 0.55 }] });
+
+    // table
+    $('#nd-table').innerHTML = list.length ? `<table class="nd-tbl"><thead><tr><th>Interface</th><th>Status</th><th>IP addresses</th>
+        <th class="r">Download</th><th class="r">Upload</th><th class="r">Peak ↓ / ↑</th><th class="r">Packets in / out</th><th class="r">Errors</th><th class="r">Drops</th><th class="r">Received / sent</th></tr></thead><tbody>
+      ${list.map((i) => { const iv = inv.get(i.name); const col = { up: '#3ccf6e', warn: '#f08a3a', bad: '#ea5a44', down: '#8d96a5' }[i.status];
+        return `<tr data-if="${esc(i.name)}" class="${i.name === selName ? 'sel' : ''}">
+        <td><b>${esc(i.name)}</b>${i.desc && i.desc !== i.name ? `<div class="m">${esc(i.desc)}</div>` : ''}${iv?.kind === 'vpn' ? ' <span class="m">VPN</span>' : ''}</td>
+        <td class="nowrap"><span class="nd-dot" style="background:${col}"></span>${i.up ? 'Up' : 'Down'}${i.up && i.speed ? ` <span class="m">${fmtBits(i.speed)}</span>` : ''}${i.up && i.busy > 0.01 ? ` <span class="m">· ${Math.round(i.busy * 100)}% busy</span>` : ''}</td>
+        <td class="mono small">${(iv?.ips || []).map(esc).join('<br>') || '<span class="m">—</span>'}</td>
+        <td class="r">${ndBits(i.last?.rx != null ? i.last.rx * 8 : null)}</td><td class="r">${ndBits(i.last?.tx != null ? i.last.tx * 8 : null)}</td>
+        <td class="r m">${ndBits(i.peakRx * 8)} / ${ndBits(i.peakTx * 8)}</td>
+        <td class="r">${ndPps(i.last?.rp)} / ${ndPps(i.last?.tp)} <span class="m">/s</span></td>
+        <td class="r"${i.err >= 1 ? ' style="color:#f08a3a"' : ''}>${Math.round(i.err)}</td><td class="r"${i.drop >= 1 ? ' style="color:#f08a3a"' : ''}>${Math.round(i.drop)}</td>
+        <td class="r m">${fmtBytes(i.rx_total)} / ${fmtBytes(i.tx_total)}</td></tr>`; }).join('')}
+      </tbody></table><div class="m" style="margin-top:6px;font-size:12px">Errors and drops are counted over the selected window. Received / sent are the totals since the interface came up.${hidden ? ` ${hidden} inactive interface${hidden === 1 ? ' is' : 's are'} hidden (down, no traffic).` : ''}</div>`
+      : '<div class="nd-empty">Waiting for interface data…</div>';
+  }
+
+  const poll = async () => {
+    if (!$('#nd-root')) return;
+    const get = () => api('GET', `/api/agents/${a.id}/live/net?since=${lastTs}`);
+    let r = await get();
+    if (!r.active && Date.now() - lastStart > 20000) {
+      lastStart = Date.now();
+      try { await api('POST', `/api/agents/${a.id}/live`); startErr = ''; } catch (e) { startErr = e.message; }
+      r = await get();
+    }
+    if (!$('#nd-root')) return;
+    if (r.now) skew = r.now - Date.now();
+    if (Object.keys(r.ifaces || {}).length) meta = r.ifaces;
+    for (const s of r.samples) if (s.ts > lastTs) { buf.push(s); lastTs = s.ts; }
+    const cut = Date.now() + skew - 30 * 60000;
+    while (buf.length && buf[0].ts < cut) buf.shift();
+    polls++;
+    render();
+  };
+  render();
+  const safe = () => poll().catch(() => {}); // a hiccup shouldn't toast every 2 s
+  state.timers.push(setInterval(safe, 2000));
+  await safe();
 }
 
 function termEntryHtml(j) {
