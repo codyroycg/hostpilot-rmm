@@ -5,7 +5,7 @@ import { HttpError, randHex, sha256, hashPassword, verifyPassword, SHELLS, clamp
 import { queueJobs, isPolling, waitForJob } from './jobs.js';
 import { AGENT_VERSIONS, ANDROID_AGENT } from './agent-routes.js';
 import { createRemoteSession } from './remote.js';
-import { readTrack, lastPositions, tracking as gpsTracking } from './gps.js';
+import { readTrack, tracking as gpsTracking } from './gps.js';
 import { createTerminalSession } from './terminal.js';
 import { startLive, readLive, readLiveNet } from './live.js';
 import { normalizeCidr, presentNetDevice, NET_TYPES } from './netmap.js';
@@ -248,6 +248,7 @@ function presentAgent(a) {
     roles_manual: a.roles_manual != null,
     role_choices: rolesFor(a.platform).map((id) => ({ id, label: PACKS[id].label })),
     privacy_mode: !!a.privacy_mode,
+    watch_auto: !!a.watch_auto,
     privacy_by: a.privacy_mode ? a.privacy_by || null : null,
     privacy_at: a.privacy_mode ? a.privacy_at || null : null,
     wsus: !!a.wsus,
@@ -1699,6 +1700,19 @@ route('GET', '/api/agents/:id/live', (ctx) => { need(ctx); return readLive(ctx.p
 // Network tab: per-interface live rates; ?since=<ms> returns only newer samples
 route('GET', '/api/agents/:id/live/net', (ctx) => { need(ctx); return readLiveNet(ctx.params.id, ctx.query.get('since')); });
 
+// ---------- smart watch (Android) ----------
+// PUT /api/agents/:id/watch {auto}: send the phone's status to its paired watch whenever it changes (it's picked up
+// with the next check-in)
+route('PUT', '/api/agents/:id/watch', (ctx) => {
+  const u = need(ctx, 'tech');
+  const a = loadAgent(ctx.params.id);
+  if (a.platform !== 'android') throw new HttpError(400, 'Only Android phones send their status to a watch');
+  const on = ctx.body?.auto === true;
+  run('UPDATE agents SET watch_auto=? WHERE id=?', on ? 1 : 0, a.id);
+  audit(u.username, 'watch.auto', `${a.hostname}: ${on ? 'on' : 'off'}`);
+  return { ok: true, auto: on };
+});
+
 // ---------- live location (map) ----------
 // GET /api/agents/:id/gps?since=<ms>&live=1 — the track since `since`; live=1 (the map is open) keeps the device
 // reporting its position every gps_interval seconds (Android app, Windows location service)
@@ -1709,12 +1723,6 @@ route('GET', '/api/agents/:id/gps', (ctx) => {
   if (live && a.privacy_mode && !gpsTracking(a.id)) privacyGuard(u, a, 'live location tracking');
   return readTrack(a, u.username, { since: ctx.query.get('since'), live });
 });
-// fleet map: newest position of every device the user can see
-route('GET', '/api/locations', (ctx) => {
-  need(ctx, 'tech');
-  return lastPositions(all(`SELECT a.id, a.hostname, a.platform, a.isp_loc, a.isp_ip, a.public_ip FROM agents a WHERE ${agentScopeSql('a')}`));
-});
-
 // ---------- terminal (Linux) ----------
 
 route('POST', '/api/agents/:id/terminal', (ctx) => {

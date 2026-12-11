@@ -142,6 +142,7 @@ addColumn('agents', 'privacy_by', 'TEXT');
 addColumn('agents', 'privacy_at', 'INTEGER');
 addColumn('agents', 'isp', 'TEXT');               // internet provider of public_ip (looked up by the server)
 addColumn('agents', 'isp_ip', 'TEXT');            // the public_ip that isp belongs to
+addColumn('agents', 'watch_auto', 'INTEGER DEFAULT 0'); // Android: send the status to the paired smart watch whenever it changes
 addColumn('agents', 'isp_loc', 'TEXT');           // "lat,lon,City, Region, CC": approximate place of that IP
 addColumn('agents', 'roles_manual', 'TEXT');      // JSON list of roles set by hand; NULL = detect automatically
 addColumn('agents', 'usb_disabled', 'TEXT');      // JSON list of USB devices disconnected from HostPilot

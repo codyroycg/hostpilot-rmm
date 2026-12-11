@@ -73,6 +73,12 @@ final class Commands {
             case "lock": return lock(c, a.optString("message", ""));
             case "message": return message(c, a.optString("title", "Message from IT"), a.optString("text", ""));
             case "locate": return locate(c);
+            case "watch": {
+                String err = WatchInfo.show(c);
+                if (err != null) return Result.fail(err);
+                String[] t = WatchInfo.text(c);
+                return Result.ok("Status notification posted. It reaches the watch if the watch's phone app (GloryFit for a Matast T60) forwards HostPilot Agent notifications.\n\n" + t[0] + "\n" + t[1]);
+            }
             case "save": return save(c, a.optString("url", ""), a.optString("name", ""));
             case "unlock": {
                 RemoteService svc = RemoteService.instance;

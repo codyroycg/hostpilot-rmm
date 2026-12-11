@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { route, sendText, clientIp, publicUrl } from './router.js';
-import { get, run, tx, getSettings } from './db.js';
+import { all, get, run, tx, getSettings } from './db.js';
 import { HttpError, uuid, randHex, sha256, safeEqualHex, truncate, clampInt, PLATFORMS, isPublicIp } from './util.js';
 import { addWaiter, claimJobs, queueJobs, maskSecrets } from './jobs.js';
 import { evaluateThresholds, resolveAlert, openAlert } from './alerts.js';
@@ -274,7 +274,7 @@ route('POST', '/api/agent/checkin', (ctx) => {
   const watch = watchedServices(merged);
   // "service not running" monitors evaluate their own services (with their own severity and fix)
   if (services) evaluateServices(named, services, baseWatchedServices(merged));
-  return { ok: true, checkin_seconds: getSettings().checkin_seconds, watch_services: [...new Set([...watch, ...monitorServicesFor(merged)])].slice(0, 80) };
+  return { ok: true, checkin_seconds: getSettings().checkin_seconds, watch: a.platform === 'android' ? watchInfo(merged) : undefined, watch_services: [...new Set([...watch, ...monitorServicesFor(merged)])].slice(0, 80) };
 });
 
 const LAPTOP = new Set([8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32]);
@@ -544,6 +544,25 @@ route('POST', '/api/gps/:id', async (ctx) => {
   for await (const c of ctx.req) { body += c; if (body.length > 2000) break; }
   return sendText(ctx.res, 200, samplerPost(String(ctx.params.id), ctx.query.get('token'), body));
 }, { raw: true });
+// ---------- smart watch (Android) ----------
+/** What the phone shows on its paired watch: client, open alerts (newest first), update, maintenance. */
+function watchInfo(a) {
+  const alerts = all("SELECT message FROM alerts WHERE agent_id=? AND status IN ('open','ack') ORDER BY (severity='critical') DESC, updated_at DESC LIMIT 3", a.id);
+  const n = get("SELECT COUNT(*) AS n FROM alerts WHERE agent_id=? AND status IN ('open','ack')", a.id).n;
+  const client = a.client_id ? get('SELECT name FROM clients WHERE id=?', a.client_id)?.name : '';
+  return {
+    auto: !!a.watch_auto, client: client || '', alerts: n, alert_top: alerts.map((x) => String(x.message || '').slice(0, 80)),
+    update: !!(a.agent_version && AGENT_VERSIONS.android && a.agent_version !== AGENT_VERSIONS.android), maintenance: !!a.maintenance,
+  };
+}
+// the app's "Automatic updates" switch: {auto}
+route('POST', '/api/agent/watch', (ctx) => {
+  const a = authAgent(ctx);
+  const on = ctx.body?.auto === true;
+  run('UPDATE agents SET watch_auto=? WHERE id=?', on ? 1 : 0, a.id);
+  return { ok: true, auto: on };
+});
+
 // Android agent: {lat, lon, acc, ts, speed, heading, provider}
 route('POST', '/api/agent/location', (ctx) => agentLocation(authAgent(ctx), ctx.body));
 

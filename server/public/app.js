@@ -244,7 +244,7 @@ function chart(rows, series, { hours = 24, rate = false } = {}) {
 
 // ---------------- layout & routing ----------------
 const NAV = [
-  ['#/', 'Dashboard'], ['#/devices', 'Devices'], ['#/map', 'Map'], ['#/clients', 'Clients'], ['#/contacts', 'Contacts'], ['#/tickets', 'Tickets', 'tickets'], ['#/alerts', 'Alerts', 'alerts'], ['#/messages', 'Messages', 'chat'],
+  ['#/', 'Dashboard'], ['#/devices', 'Devices'], ['#/clients', 'Clients'], ['#/contacts', 'Contacts'], ['#/tickets', 'Tickets', 'tickets'], ['#/alerts', 'Alerts', 'alerts'], ['#/messages', 'Messages', 'chat'],
   null, ['#/patching', 'Patch manager'], ['#/monitors', 'Monitors'], ['#/roles', 'Role monitoring'], ['#/policies', 'Policies'], ['#/scripts', 'Scripts'], ['#/automation', 'Automation'], ['#/jobs', 'Job history'], ['#/software', 'Software'], ['#/network', 'Network'],
   null, ['#/docs', 'Documentation'], ['#/warranty', 'Warranty'], ['#/reports', 'Reports'], ['#/settings', 'Settings'],
 ];
@@ -296,7 +296,6 @@ async function updateAlertBadge() {
 const ROUTES = [
   [/^#?\/?$/, pageDashboard, 'Dashboard'],
   [/^#\/devices$/, pageDevices, 'Devices'],
-  [/^#\/map$/, pageMap, 'Map'],
   [/^#\/devices\/([^/]+)(?:\/(\w+))?$/, pageDevice, 'Device'],
   [/^#\/clients$/, pageClients, 'Clients'],
   [/^#\/clients\/(\d+)$/, pageClient, 'Client'],
@@ -1871,37 +1870,6 @@ function osmMap(box, { center = [20, 0], zoom = 2 } = {}) {
   return m;
 }
 
-/** Fleet map: every device's newest position (GPS, or approximate from its public IP). */
-async function pageMap(view) {
-  view.innerHTML = `<div class="page-head"><div><h1>Map</h1><div class="muted small" style="margin-top:4px">Newest known position of each device. Solid dots: GPS / location service; orange dashed: approximate, from the public IP address. Live tracking is on each device's Overview.</div></div>
-    <div class="row"><input type="search" id="map-q" placeholder="Filter devices…" style="width:220px"><button class="btn" id="map-fit">Show all</button></div></div>
-    <div class="grid" style="grid-template-columns:minmax(0,1fr) 300px;gap:12px;align-items:start">
-      <div class="card flush"><div id="fleet-map" style="height:calc(100vh - 210px);min-height:420px"></div></div>
-      <div class="card flush" style="max-height:calc(100vh - 210px);overflow:auto"><table class="table"><tbody id="map-list"><tr><td class="muted">Loading…</td></tr></tbody></table></div></div>`;
-  const map = can('tech') ? osmMap($('#fleet-map'), { center: [30, 0], zoom: 2 }) : null;
-  if (!map) { $('#fleet-map').innerHTML = '<div class="empty">Technicians and admins only.</div>'; return; }
-  let rows = [], firstFit = true;
-  const shown = () => { const q = $('#map-q').value.trim().toLowerCase(); return rows.filter((r) => !q || r.hostname.toLowerCase().includes(q)); };
-  const render = () => {
-    const list = shown();
-    map.layers.track = [];
-    map.layers.points = list.map((r) => ({ id: r.id, lat: r.lat, lon: r.lon, acc: r.approx ? 0 : r.acc, cls: r.approx ? 'approx' : 'now', label: r.hostname,
-      title: `${r.hostname} · ${r.approx ? 'approximate (public IP)' : `${GPS_SRC[r.source] || r.source} · ${fmtAgo(r.ts)}`}` }));
-    if (firstFit && list.length) { map.fit(list.map((r) => [r.lat, r.lon]), 14); firstFit = false; } else map.draw();
-    $('#map-list').innerHTML = list.length ? list.map((r) => `<tr><td><a href="#/devices/${r.id}/overview"><strong>${esc(r.hostname)}</strong></a>
-      <div class="small muted">${r.approx ? 'Approximate (public IP)' : `${esc(GPS_SRC[r.source] || r.source || '')} · ${fmtAgo(r.ts)}`}</div></td>
-      <td style="text-align:right"><button class="btn sm" data-map-go="${esc(r.id)}">Show</button></td></tr>`).join('')
-      : '<tr><td class="muted">No device has a known location yet. Phones report one with Locate or while their Location tab is open; other devices get an approximate one from their public IP.</td></tr>';
-  };
-  const load = async () => { if (!$('#fleet-map')) return; rows = await api('GET', '/api/locations'); render(); };
-  $('#map-q').addEventListener('input', () => { firstFit = true; render(); });
-  $('#map-fit').addEventListener('click', () => { const l = shown(); if (l.length) map.fit(l.map((r) => [r.lat, r.lon]), 14); });
-  $('#map-list').addEventListener('click', (e) => { const b = e.target.closest('[data-map-go]'); if (!b) return; const r = rows.find((x) => x.id === b.dataset.mapGo); if (r) map.setView(r.lat, r.lon, r.approx ? 11 : 16); });
-  $('#fleet-map').addEventListener('click', (e) => { const p = e.target.closest('[data-map-id]'); if (p) location.hash = `#/devices/${p.dataset.mapId}/overview`; });
-  await load();
-  every(30000, load);
-}
-
 const GPS_RANGES = [['live', 'Live (since opened)'], ['1h', 'Last hour'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days']];
 const GPS_SRC = { gps: 'GPS', network: 'Wi-Fi / cell network', fused: 'Combined (GPS + network)', windows: 'Windows location service', android: 'Phone', ip: 'Public IP (approximate)' };
 /** Location card at the bottom of a device's Overview: stored track, and live tracking while switched on. */
@@ -1985,7 +1953,7 @@ async function pageAndroid(view, a, tab) {
     <div class="page-head"><div>
       <h1>${statusDot(a)}${esc(a.hostname)} <span class="obj-id">${esc(a.id)}</span></h1>
       <div class="muted small" style="margin-top:4px">${osCell(a)} · ${classBadge(a.device_class)} · ${a.client_name ? `<a href="#/clients/${a.client_id}">${esc(a.client_name)}</a>` : 'No client'} · ${a.maintenance ? badge('maintenance', 'warn') : a.online ? badge('online', 'ok') : badge(`offline · ${fmtAgo(a.last_seen)}`, 'bad')}${privacyBadge(a)}</div></div>
-      <div class="row">${tech ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener" title="See and control the screen (needs Remote control turned on in the app on the phone)">Remote control</a>${cmd('unlock', '🔓 Unlock', 'Wake the screen and unlock it, typing the PIN if you give it')}${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
+      <div class="row">${tech ? `<a class="btn primary" href="/remote.html#${encodeURIComponent(a.id)}" target="_blank" rel="noopener" title="See and control the screen (needs Remote control turned on in the app on the phone)">Remote control</a>${cmd('unlock', '🔓 Unlock', 'Wake the screen and unlock it, typing the PIN if you give it')}${cmd('ring', '🔔 Ring', 'Play a loud sound for a while, even on silent, to find the device')}${cmd('locate', '📍 Locate', 'Ask the device for its current position')}${cmd('lock', '🔒 Lock', 'Lock the screen now')}${cmd('watch', '⌚ Show on watch', 'Send the HostPilot status to the smart watch paired with this phone (as a notification its watch app forwards)')}${cmd('message', '💬 Send message', 'Show a notification on the device')}<button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
     ${a.online ? '' : `<div class="card small" style="margin-bottom:12px;border-color:var(--warn)">The device hasn't checked in for ${fmtAgo(a.last_seen).replace(/ ago$/, '')}. Commands wait and run when it's back online. If it stays offline while the phone is on, check that the HostPilot Agent app is allowed to use the battery without restrictions.</div>`}
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
@@ -2033,12 +2001,20 @@ async function androidOverview(el, a) {
       ${perm(p.remote, 'Remote control & unlock', p.screen_view === false ? 'Accessibility service. Needed for Remote control and Unlock (seeing the screen needs Android 11+)' : 'Accessibility service. Needed for Remote control and Unlock')}
       ${perm(p.lock, 'Remote lock', 'Device admin, needed for Lock')}
     </tbody></table><div class="small muted" style="margin-top:8px">The user turns these on in the HostPilot Agent app on the device.</div></div>
+    <div class="card"><h3>Smart watch</h3><dl class="kv">${kv('Status on watch', a.watch_auto ? badge('automatic', 'ok') + ' <span class="small muted">sent whenever it changes</span>' : badge('on request') + ' <span class="small muted">sent with Show on watch</span>')}</dl>
+      <div class="small muted" style="margin:8px 0">The phone shows its HostPilot status (connected, alerts, privacy mode, update, battery) as a notification. A basic watch such as a Matast T60 displays it when its phone app (GloryFit) forwards notifications from <strong>HostPilot Agent</strong>.</div>
+      ${can('tech') ? `<div class="row"><button class="btn sm" data-action="android-cmd" data-cmd="watch" data-id="${a.id}">⌚ Show on watch</button><button class="btn sm" id="watch-auto">${a.watch_auto ? 'Turn automatic off' : 'Send automatically'}</button></div>` : ''}</div>
     <div class="card" id="ov-assign"><h3>Contact, roles & patching</h3><div class="muted small">Loading…</div></div>
     ${chartCard('perf', 'Memory & storage')}
     ${a.notes ? `<div class="card"><h3>Notes</h3><div style="white-space:pre-wrap">${esc(a.notes)}</div></div>` : ''}
   </div>${can('tech') ? '<div id="ov-loc" class="ov-loc"></div>' : ''}`;
   const perf = chartPanel(a, 'perf', [['mem', 'Memory', 'var(--c2)'], ['disk', 'Storage', 'var(--c3)']]);
   if (can('tech')) devLocation($('#ov-loc', el), a).catch(() => {});
+  $('#watch-auto', el)?.addEventListener('click', guard(async () => {
+    await api('PUT', `/api/agents/${a.id}/watch`, { auto: !a.watch_auto });
+    toast(a.watch_auto ? 'The watch now gets the status only on request' : 'The watch now gets the status whenever it changes');
+    router();
+  }));
   await Promise.all([perf(), devAssignCard(a).catch(() => {})]);
 }
 
@@ -2093,6 +2069,8 @@ async function androidCommand(a, cmd) {
     }));
   } else if (cmd === 'locate') {
     await send('android.locate', {}, 'Locate');
+  } else if (cmd === 'watch') {
+    await send('android.watch', {}, 'Show on watch');
   }
 }
 

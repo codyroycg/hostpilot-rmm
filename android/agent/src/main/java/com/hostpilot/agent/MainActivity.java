@@ -229,6 +229,51 @@ public class MainActivity extends Activity {
         });
         priv.addView(pb);
 
+        // smart watch: the status goes to the watch as a notification its phone app (e.g. GloryFit) forwards
+        LinearLayout wc = card();
+        root.addView(wc);
+        final boolean wAuto = WatchInfo.auto(this);
+        TextView wtitle = text("Smart watch", 16, R.color.text);
+        wtitle.setTypeface(Typeface.DEFAULT_BOLD);
+        wc.addView(wtitle);
+        wc.addView(text("Shows the HostPilot status on your watch. In your watch's app (GloryFit for a Matast T60), turn on notifications for \"HostPilot Agent\"."
+                + (wAuto ? " Automatic updates are on: the watch gets the status whenever it changes." : ""), 13, R.color.muted));
+        final Button wshow = button("Show on watch now", true);
+        wshow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String err = WatchInfo.show(MainActivity.this);
+                android.widget.Toast.makeText(MainActivity.this, err != null ? err : "Sent. It shows on the watch if its app forwards HostPilot Agent notifications.",
+                        android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+        wc.addView(wshow);
+        final Button wb = button(wAuto ? "Turn automatic updates off" : "Turn automatic updates on", false);
+        wb.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                wb.setEnabled(false);
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        String err = null;
+                        try {
+                            JSONObject r = Net.call(MainActivity.this, "POST", "/api/agent/watch", new JSONObject().put("auto", !wAuto), 20000);
+                            Prefs.get(MainActivity.this).edit().putBoolean("watch_auto", r.optBoolean("auto", !wAuto)).remove("watch_sig").apply();
+                        } catch (Exception e) {
+                            err = e.getMessage() == null ? e.toString() : e.getMessage();
+                        }
+                        final String fe = err;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (fe != null) android.widget.Toast.makeText(MainActivity.this, "Couldn't change it: " + fe, android.widget.Toast.LENGTH_LONG).show();
+                                else if (!wAuto) WatchInfo.show(MainActivity.this);
+                                render();
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+        wc.addView(wb);
+
         if (Prefs.offeredVersion(this) > BuildConfig.VERSION_CODE) {
             LinearLayout up = card();
             root.addView(up);

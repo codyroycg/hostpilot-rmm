@@ -103,20 +103,6 @@ export function readTrack(agent, username, { since, live }) {
   };
 }
 
-/** Fleet map: the newest position of every device (GPS or approximate from IP). */
-export function lastPositions(agents) {
-  const out = [];
-  for (const a of agents) {
-    const l = get('SELECT ts, lat, lon, acc, source FROM locations WHERE agent_id=? ORDER BY ts DESC LIMIT 1', a.id);
-    if (l) { out.push({ id: a.id, hostname: a.hostname, platform: a.platform, ...l, approx: false }); continue; }
-    if (a.isp_loc && a.isp_ip === a.public_ip) {
-      const [lat, lon] = String(a.isp_loc).split(',').map(Number);
-      if (Number.isFinite(lat) && Number.isFinite(lon)) out.push({ id: a.id, hostname: a.hostname, platform: a.platform, lat, lon, acc: 5000, ts: null, source: 'ip', approx: true });
-    }
-  }
-  return out;
-}
-
 export function pruneLocations() {
   run('DELETE FROM locations WHERE ts < ?', Date.now() - KEEP_DAYS * 86400_000);
   for (const [id, s] of sessions) if (s.until < Date.now() - 3600_000) sessions.delete(id);

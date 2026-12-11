@@ -230,7 +230,7 @@ While it's on, technicians get an error when they open remote control, a screens
 
 ### Live location (GPS)
 
-Every device's **Overview** ends with a **Location** map showing its stored positions, and **Map** in the menu shows every device on one map. On Windows and Android, **Track live** follows the device:
+Every device's **Overview** ends with a **Location** map showing its stored positions. On Windows and Android, **Track live** follows the device:
 
 - **Android:** while live tracking is on, the phone reports a fix about every 30 s (*Settings → `gps_interval`*, 5–300). It stops about 2 minutes after you leave the page, so nothing is tracked while nobody is looking. The app needs location permission ("Allow all the time" for the screen-off case). **Locate** results are stored on the same track.
 - **Windows:** Track live starts a small job that reads the Windows location service (GPS if the computer has one, otherwise Wi-Fi positioning, which is usually within a few hundred metres, or worse on desktops). If Windows gives no position to the SYSTEM account, the job runs in the signed-in user's session instead. *Settings → Privacy → Location* must allow desktop apps. It stops on its own within about a minute of you leaving the page.
@@ -387,6 +387,25 @@ To install it from your server: user menu → **Technician app for Android** →
 - **Unlock**: wakes the screen and swipes the lock screen away. If you type the PIN or password in the Unlock dialog, the agent enters it on the lock screen's keypad or password field. The PIN is masked in the command history and not stored. A pattern lock can't be typed: draw it with Remote control. After several wrong tries Android makes everyone wait.
 - **Offer update** (device Settings tab, or **Update agent** for several devices): Android only installs apps when the user confirms, so the agent shows an "update available" notification that downloads the new APK from your server. Agents also show it by themselves when the server has a newer build.
 - **Uninstall agent**: the device forgets its credentials, gives up remote lock and shows a notification to uninstall the app.
+- **Show on watch**: shows the agent's status on a smart watch paired with the phone (see below).
+
+### Smart watch status
+
+Basic smart watches such as the **Matast T60** can't run apps. Their phone app (GloryFit for the T60) mirrors the phone's notifications to the watch. So the agent puts its status in a short notification, which the watch displays:
+
+```
+HostPilot: connected
+Pixel 8 - Acme Dental
+Checked in 14:05
+1 open alert: Storage almost full (95%)
+Privacy mode on
+Phone battery 80%
+Agent 1.261210.1405
+```
+
+- **When it's sent:** when a technician clicks **⌚ Show on watch** on the phone's page, or when the user taps **Show on watch now** in the HostPilot Agent app. With **automatic updates** on, it's also sent whenever the status changes: the phone loses or regains the server (after 5 minutes), the number of open alerts changes, privacy mode or maintenance mode changes, or an agent update becomes available. Turn automatic updates on in the app's **Smart watch** card or on the device page (**Smart watch → Send automatically**). It's off by default, because each update makes the watch buzz.
+- **Setup on the phone:** in the watch's app (GloryFit: *Device → Notifications* or *Message push*), turn on notifications for **HostPilot Agent**. The agent posts on its own *Watch status* notification channel, at normal importance; most watch apps skip silent notifications.
+- **Limits:** the watch only shows what its app forwards, as text. There's no screen or button of HostPilot's own on the watch, and long lines are cut to fit. The watch's own data (heart rate, steps) isn't read.
 
 **Enrolling a phone:** on the client's page, send the **Android agent (.apk)** link to the phone, open it there, open the downloaded file and allow the browser to install apps when asked. The server stamps its address and the client's enrollment token into the file (in the APK Signing Block, so the signature stays valid), and the app enrolls by itself the first time it opens. The user can also type the server address and token in the app, or open a `hostpilot-agent://enroll?server=…&token=…` link.
 

@@ -194,6 +194,7 @@ public class AgentService extends Service {
             Log.e(TAG, "check-in failed", t);
             Prefs.error(this, t.toString());
         }
+        try { WatchInfo.checkinFailed(this); } catch (RuntimeException ignored) { }
         return false;
     }
 
@@ -290,6 +291,7 @@ public class AgentService extends Service {
             JSONObject r = Net.call(this, "POST", "/api/agent/checkin", Inventory.checkin(this), 30000);
             int interval = Math.max(15, Math.min(3600, r.optInt("checkin_seconds", 60)));
             Prefs.ok(this, interval);
+            try { WatchInfo.fromCheckin(this, r.optJSONObject("watch")); } catch (RuntimeException e) { Log.w(TAG, "watch status: " + e); }
         } catch (Net.HttpError e) {
             // the server answered but couldn't take the status report: still fetch commands so Ring, Lock… keep working
             if (e.code == 401 || e.code < 500) throw e;

@@ -276,7 +276,7 @@ export const TASKS = {
 };
 
 // Android has no shell: its tasks are commands the agent app runs itself (job shell "_android", body JSON).
-const ANDROID_ONLY = new Set(['android.ring', 'android.lock', 'android.message', 'android.locate', 'android.unlock', 'android.save']);
+const ANDROID_ONLY = new Set(['android.ring', 'android.lock', 'android.message', 'android.locate', 'android.unlock', 'android.save', 'android.watch']);
 Object.assign(TASKS, {
   'android.ring': {
     title: (a) => `Ring for ${a.seconds} s`, timeout: 60,
@@ -292,6 +292,8 @@ Object.assign(TASKS, {
     args: (a) => ({ title: noCtl(a.title, 100, 'Title'), text: need(S(a.text, 1000).replace(/\r/g, '').trim(), 'Message') }),
   },
   'android.locate': { title: () => 'Locate', timeout: 150, args: () => ({}) },
+  // posts the agent's status as a notification, which a paired watch's phone app (e.g. GloryFit) forwards to the watch
+  'android.watch': { title: () => 'Show on watch', timeout: 60, args: () => ({}) },
   // a file sent from the console: the app downloads it into the phone's Download folder
   'android.save': { internal: true, title: (a) => `Send file ${a.name}`, timeout: 7200, args: (a) => ({ url: S(a.url, 300), name: need(noCtl(a.name, 200, 'File name'), 'File name') }) },
   // wake the screen and dismiss the lock screen; with a PIN/password, also type it (never stored: masked in history)
