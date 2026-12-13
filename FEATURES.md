@@ -153,6 +153,7 @@ This file checks HostPilot against a typical RMM evaluation checklist (December 
 | ◐ | **Vulnerability management beyond patches** | Missing patches and policy compliance only. No CVE findings. |
 | ✗ | **Backup and DR** | Not included (Veeam detected as a role; its services are monitored). |
 | ◐ | **Mobile device management** | Android agent (inventory, locate, lock, ring, remote control, unlock). 🆕 Commands arrive within seconds with the app closed and the phone asleep (the agent keeps a request to the server open). 🆕 Send message also works on Windows, Linux and macOS computers (Lock and Ring are Android only). No iOS, no configuration profiles. |
+| ✅ 🆕 | **Technician mobile app** | Android: a phone layout of the console (bottom tabs, Home tiles, card lists with filter chips, device Actions sheet, bottom-sheet dialogs, pull to refresh) and notification settings where every option can be turned on and off: alerts by severity, offline, assigned to me, client; cleared alerts; chat; tickets and replies; job results; approvals; check every 1, 5 or ~15 minutes; quiet hours; sound and vibration per category; lock-screen privacy. ✗ No iOS app; notifications are polled, not pushed through Google's push service. |
 | ✗ | **Microsoft 365 / cloud administration** | Not included. |
 | ◐ | **PSA** | Tickets, contacts, end-user portal and documentation. No contracts, time tracking or billing. |
 | ✗ | **Network configuration backup / deployment** | Not included (read-only discovery). |

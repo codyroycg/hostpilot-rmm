@@ -113,7 +113,7 @@ Manual removal: `sudo launchctl bootout system/com.hostpilot.agent; sudo rm -rf 
 - **Password vault**: usernames, passwords, URLs and notes per client or device, encrypted on the server with AES-256-GCM. Tech role and up only; every reveal or copy is written to the audit log; a strong-password generator is built in. See `VAULT_KEY` below.
 - **Warranty tracking** (Warranty page and device Overview): purchase date, warranty end date and a note per device, with expired / ending soon / covered / unknown tiles, a **Look up** link to the manufacturer's warranty page for the serial number (Dell, Lenovo, HP, Apple, Microsoft, ASUS, Acer), CSV import (by serial number or hostname) and CSV export. An alert is raised N days before a warranty ends (Settings).
 - **API keys** (user menu → API keys): personal keys for scripts and integrations, `Authorization: Bearer hpk_…`, limited to a role you pick (viewer, tech or admin, never more than your own), with optional expiry and last-used time. Every console action is available through the REST API, for example `GET /api/agents`, `POST /api/tickets`, `POST /api/agents/{id}/task`, `GET /api/alerts`.
-- **Android app for technicians**: the full console in an app (Android 8+), with push-style notifications for new alerts and end-user chat messages, file downloads to the phone's Downloads folder, and uploads from the phone. Download it from the user menu → **Technician app for Android**. See [Android app](#android-app).
+- **Android app for technicians**: the console in a phone layout (Android 8+: bottom tabs, card lists, bottom sheets), with notifications you can tune one by one (alerts by severity and client, chat, tickets, job results, approvals, quiet hours, sound per category), file downloads to the phone's Downloads folder, and uploads from the phone. Download it from the user menu → **Technician app for Android**. See [Android app](#android-app).
 - **Android phones and tablets as managed devices** (Android 8+): the client page's **Android agent (.apk)** link downloads an agent with the server and token built in, so it enrolls itself when opened. The device page shows model, Android version and security patch age, battery level / health / temperature, storage, memory, screen lock, encryption, developer options, USB debugging, root, carrier, network and installed apps, with **Remote control** (see and control the screen), **Unlock**, **Ring** (loud, even on silent), **Locate** (map link), **Lock** and **Send message** buttons. See [Android agent](#android-agent).
 - **pfSense / OPNsense and BusyBox devices** (OpenWrt routers, embedded Linux, minimal Alpine): a small agent in plain `sh` with inventory, live monitoring, alerts, scripts, restart / shut down and self-update. See [pfSense and BusyBox agent](#pfsense-and-busybox-agent).
 
@@ -364,9 +364,22 @@ Firewalls and small Linux devices get one agent, `server/agents/posix-agent.sh`.
 
 The `android/` folder is a small native app (Java, no third-party libraries). It shows the console in a WebView and adds:
 
-- **Notifications** for new alerts and for chat messages from end users. Tapping one opens that device or conversation. After you sign in, the phone registers itself (`POST /api/mobile/register`) and gets a token that can only read the notification feed. It's revoked when you sign out, change server, or an admin resets your password.
-  - By default the phone checks about every 15 minutes (Android stretches this while the phone sleeps).
-  - **Instant notifications** (in **Phone app settings** in the console menu) checks every minute and keeps a small notification in the status bar.
+- **A phone layout** instead of the desktop console: a bottom tab bar (Home, Devices, Alerts, Tickets, More), a top bar with back, search and the bell, and phone versions of the main pages:
+  - **Home**: tiles for online/offline devices, open alerts, your tickets, approvals and failed jobs, plus a "Needs attention" list.
+  - **Devices / Alerts / Tickets**: searchable card lists with filter chips. Alerts have a ⋯ sheet for acknowledge, resolve, snooze and assign.
+  - **Device page**: a compact header and one **Actions** button that opens every device action as a sheet; the tabs become a scrolling chip row.
+  - Every dialog opens as a bottom sheet, tables become cards, and list pages refresh when you pull down. The phone's Back button closes an open sheet first.
+  - The layout only turns on inside the app. To preview it in a browser, add `?app=1` to the console address (`?app=0` turns it off again).
+- **Notifications**, tapping one opens the right page. After you sign in, the phone registers itself (`POST /api/mobile/register`) and gets a token that can only read the notification feed. It's revoked when you sign out, change server, or an admin resets your password. Everything is set in **More → Notification settings**, and every option can be turned on and off:
+  - **Alerts**: critical, warning and info separately; device offline; only alerts assigned to you; which clients; a notification when an alert clears; group into one summary when more than 2, 3, 5 or 10 arrive at once.
+  - **Chat messages** from end users, with or without the message text.
+  - **Tickets**: new tickets, replies from contacts and end users, only tickets assigned to you.
+  - **Job results** for your own scripts and commands: off, failures only, or all.
+  - **Approvals waiting** (admins).
+  - **How often to check**: every minute or every 5 minutes (keeps a small notification in the status bar), or about every 15 minutes (Android stretches this while the phone sleeps).
+  - **Quiet hours**: start and end time, days of the week, let critical alerts through, and either deliver silently or hold everything until quiet hours end.
+  - **Sound and vibration** for each kind of notification (opens Android's settings for that channel), and whether the lock screen shows details.
+  - A test notification for each kind, and **Check now**.
 - **Downloads** from the Files tab go to the phone's Downloads folder. **Uploads** use the phone's file picker.
 - Links to other sites, such as a device's web interface, open in the phone's browser.
 

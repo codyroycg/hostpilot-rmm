@@ -3,4 +3,6 @@
     <color name="brand">#2563EB</color>
     <color name="bar">#161C24</color>
     <color name="bg">#F4F6F9</color>
+    <!-- the console's dark background: status bar, navigation bar, settings screen -->
+    <color name="chrome">#0F1419</color>
 </resources>

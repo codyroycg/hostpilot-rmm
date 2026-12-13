@@ -17,6 +17,25 @@ function applyTheme(theme) {
 }
 try { applyTheme(localStorage.getItem('hp-theme') || 'auto'); } catch { /* storage blocked */ }
 
+/**
+ * Mobile app mode: the Android technician app (a WebView with the HostPilotApp bridge) gets a phone-style console
+ * (top app bar, bottom tabs, card lists, bottom sheets). Force it in a browser with ?app=1 (or localStorage
+ * hp-app-mode = 1); ?app=0 clears the stored flag. Without it the desktop console is unchanged.
+ */
+const APP_MODE = (() => {
+  let stored = false;
+  try {
+    if (/[?&]app=0\b/.test(location.search)) localStorage.removeItem('hp-app-mode');
+    stored = localStorage.getItem('hp-app-mode') === '1';
+  } catch { /* storage blocked */ }
+  return !!window.HostPilotApp || /HostPilotApp\//.test(navigator.userAgent) || /[?&]app=1\b/.test(location.search) || stored;
+})();
+if (APP_MODE) {
+  document.documentElement.classList.add('app-mode');
+  const vp = document.querySelector('meta[name=viewport]');
+  if (vp && !/viewport-fit/.test(vp.content)) vp.content += ', viewport-fit=cover';
+}
+
 async function loadPrefs() {
   try { state.prefs = await api('GET', '/api/me/prefs'); } catch { /* keep defaults */ }
   applyTheme(state.prefs.theme);
@@ -145,6 +164,7 @@ function openModal(title, bodyHtml, { wide = false, foot = '' } = {}) {
   root.innerHTML = `<div class="modal-backdrop" data-action="modal-backdrop"><div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">
     <div class="modal-head"><h2>${esc(title)}</h2><button class="x" data-action="close-modal" aria-label="Close">×</button></div>
     <div class="modal-body">${bodyHtml}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ''}</div></div>`;
+  if (APP_MODE) mobileSheetify($('.modal', root));
   return $('.modal', root);
 }
 function closeModal() { $('#modal-root').innerHTML = ''; if (state.modalTimer) { clearInterval(state.modalTimer); state.modalTimer = null; } }
@@ -253,6 +273,7 @@ const LIMITED_HIDDEN = ['#/patching', '#/monitors', '#/roles', '#/policies', '#/
 const hiddenForMe = (hash) => !!state.user?.limited && LIMITED_HIDDEN.some((p) => hash === p || hash.startsWith(p + '/'));
 
 function renderShell() {
+  if (APP_MODE) return renderAppShell();
   $('#root').innerHTML = `<div class="app">
     <aside class="sidebar" id="sidebar">
       <div class="brand"><img src="/favicon.svg" alt="">HostPilot RMM</div>
@@ -337,6 +358,7 @@ async function router() {
   const hash = location.hash || '#/';
   const r = ROUTES.find(([re]) => re.test(hash));
   const view = $('#view');
+  if (APP_MODE) appChrome(hash);
   $$('.nav a').forEach((a) => {
     const n = a.dataset.nav;
     a.classList.toggle('active', n === '#/' ? hash === '#/' || hash === '' : hash.startsWith(n));
@@ -350,8 +372,16 @@ async function router() {
   view.innerHTML = '<div class="muted">Loading…</div>';
   const nav = state.pageAbort;
   syncFavStar();
-  try { await r[1](view, ...hash.match(r[0]).slice(1)); }
-  catch (e) {
+  const page = (APP_MODE && MOBILE_PAGES.get(r[1])) || r[1];
+  if (APP_MODE && page !== r[1]) { const t = MOBILE_TITLES.get(r[1]); if (t) { $('#page-title').textContent = t; document.title = `${t} · HostPilot RMM`; } }
+  try {
+    await page(view, ...hash.match(r[0]).slice(1));
+    // app mode: the top bar already shows the title, so a page heading that only repeats it is hidden
+    if (APP_MODE && nav === state.pageAbort) {
+      const h = $('#view .page-head h1');
+      if (h && h.textContent.trim() === $('#page-title').textContent.trim()) h.classList.add('m-dup');
+    }
+  } catch (e) {
     // a page that was left while it was still loading must not paint its error over the page now shown
     if (nav !== state.pageAbort) return;
     if (e.status !== 401) view.innerHTML = `<div class="card">Error: ${esc(e.message)}</div>`;
@@ -1769,6 +1799,7 @@ async function pageDevice(view, id, tab = 'overview') {
       ${can('tech') ? `<button class="btn" data-action="run-on" data-ids="${a.id}">Run script</button><button class="btn" data-action="refresh-inv" data-id="${a.id}">Refresh inventory</button>` : ''}</div></div>
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
+  if (APP_MODE) mobileDeviceHead(view, a);
   const el = $('#tab');
   const fn = {
     overview: devOverview, network: devNetwork, terminal: devTerminal, files: devFiles, updates: devUpdates, software: devSoftware, users: devUsers,
@@ -1957,6 +1988,7 @@ async function pageAndroid(view, a, tab) {
     ${a.online ? '' : `<div class="card small" style="margin-bottom:12px;border-color:var(--warn)">The device hasn't checked in for ${fmtAgo(a.last_seen).replace(/ ago$/, '')}. Commands wait and run when it's back online. If it stays offline while the phone is on, check that the HostPilot Agent app is allowed to use the battery without restrictions.</div>`}
     <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/devices/${a.id}/${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('')}</nav>
     <div id="tab"></div>`;
+  if (APP_MODE) mobileDeviceHead(view, a);
   const fn = { overview: androidOverview, software: devSoftware, history: devHistory, jobs: devJobs, alerts: devAlerts, tickets: devTickets, docs: devDocs, settings: devSettings }[tab] || androidOverview;
   await fn($('#tab'), a);
 }
@@ -4431,6 +4463,7 @@ new MutationObserver(() => {
 
 // ---------------- small dropdown menus ----------------
 function popMenu(anchor, items) {
+  if (APP_MODE) return actionSheet(null, items); // phones: the same menu as a bottom sheet
   document.querySelector('.popmenu')?.remove();
   const menu = document.createElement('div');
   menu.className = 'popmenu';
@@ -5908,6 +5941,533 @@ function rebootModal(a, mode = 'restart') {
     closeModal(); toast(cleanErr(j.stdout) || 'Scheduled restart / shutdown cancelled');
   }));
 }
+
+// ================= mobile app mode (Android technician app, or ?app=1) =================
+// A phone-style shell around the same pages: top app bar, bottom tabs, card lists, bottom sheets for menus and
+// dialogs, pull to refresh. Only active when APP_MODE is set (see the top of this file).
+const haptic = () => { try { window.HostPilotApp?.haptic?.(); } catch { /* older app */ } };
+const mi = (d, w = 22) => `<svg viewBox="0 0 24 24" width="${w}" height="${w}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const MI = {
+  home: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h5v-6h4v6h5V9.5"/>',
+  devices: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  alerts: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
+  tickets: '<path d="M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2.5a2.5 2.5 0 0 0 0 5V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2.5a2.5 2.5 0 0 0 0-5z"/><path d="M14 5v2M14 11v2M14 17v2"/>',
+  more: '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  back: '<path d="M19 12H5M11 18l-6-6 6-6"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>',
+  chevron: '<path d="m9 6 6 6-6 6"/>',
+  clients: '<path d="M3 21h18M5 21V7l7-4 7 4v14"/><path d="M9 10h.01M15 10h.01M9 14h.01M15 14h.01M10 21v-3h4v3"/>',
+  contacts: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  messages: '<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.4A8 8 0 1 1 21 12z"/>',
+  patching: '<path d="M12 3 4 6v6c0 5 3.4 8.5 8 9.5 4.6-1 8-4.5 8-9.5V6z"/><path d="m9 12 2 2 4-4"/>',
+  monitors: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  roles: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
+  policies: '<path d="M9 3h6l1 2h3v16H5V5h3z"/><path d="m9 13 2 2 4-4"/>',
+  scripts: '<path d="m8 9-4 3 4 3M16 9l4 3-4 3M14 5l-4 14"/>',
+  automation: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  jobs: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  software: '<path d="m21 8-9-5-9 5v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  network: '<rect x="9" y="2" width="6" height="5" rx="1"/><rect x="2" y="17" width="6" height="5" rx="1"/><rect x="16" y="17" width="6" height="5" rx="1"/><path d="M12 7v5M5 17v-2.5h14V17"/>',
+  docs: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/>',
+  warranty: '<circle cx="12" cy="9" r="6"/><path d="m8.5 14-1.5 8 5-3 5 3-1.5-8"/>',
+  reports: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+  notify: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/><circle cx="18" cy="5" r="3" fill="currentColor" stroke="none"/>',
+  prefs: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+  key: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8M17 6l3 3M14 9l2 2"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+  desktop: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  remote: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4M10 7l5 3-5 3z"/>',
+  terminal: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3M12 15h6"/>',
+  power: '<path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0"/>',
+  reboot: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
+  message: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  play: '<path d="m6 4 14 8-14 8z"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/>',
+  watch: '<rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 6l1-4h4l1 4M9 18l1 4h4l1-4M12 10v2l1.5 1"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  unlock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.8-1.3"/>',
+  ring: '<path d="M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>',
+  locate: '<path d="M12 22s7-6.2 7-12a7 7 0 0 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/>',
+  check: '<path d="m5 12 5 5 9-10"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  snooze: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  server: '<rect x="4" y="3" width="16" height="7" rx="1.5"/><rect x="4" y="14" width="16" height="7" rx="1.5"/><path d="M8 6.5h.01M8 17.5h.01"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  online: '<path d="M5 12.5a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0"/><circle cx="12" cy="18.5" r="1"/><path d="M2 9.3a14.5 14.5 0 0 1 20 0"/>',
+  offline: '<path d="M2 2l20 20M8.5 15.5a5 5 0 0 1 7 0M5 12.5a10 10 0 0 1 4-2.4M19 12.5a10 10 0 0 0-2-1.6"/><circle cx="12" cy="18.5" r="1"/>',
+  approve: '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
+};
+
+const M_TABS = [['#/', 'Home', 'home'], ['#/devices', 'Devices', 'devices'], ['#/alerts', 'Alerts', 'alerts', 'nav-alerts'], ['#/tickets', 'Tickets', 'tickets', 'nav-tickets'], ['#/more', 'More', 'grid']];
+const M_ROOTS = new Set(M_TABS.map(([h]) => h));
+const MORE_GROUPS = [
+  ['Manage', [['#/clients', 'Clients', 'clients'], ['#/contacts', 'Contacts', 'contacts'], ['#/messages', 'Messages', 'messages', 'nav-chat']]],
+  ['Operations', [['#/patching', 'Patch manager', 'patching'], ['#/monitors', 'Monitors', 'monitors'], ['#/roles', 'Role monitoring', 'roles'], ['#/policies', 'Policies', 'policies'],
+    ['#/scripts', 'Scripts', 'scripts'], ['#/automation', 'Automation', 'automation'], ['#/jobs', 'Job history', 'jobs'], ['#/software', 'Software', 'software'], ['#/network', 'Network', 'network']]],
+  ['Knowledge & reports', [['#/docs', 'Documentation', 'docs'], ['#/warranty', 'Warranty', 'warranty'], ['#/reports', 'Reports', 'reports'], ['#/settings', 'Settings', 'settings']]],
+];
+if (APP_MODE) ROUTES.unshift([/^#\/more$/, pageMore, 'More']);
+const MOBILE_PAGES = new Map([[pageDashboard, pageMobileHome], [pageDevices, pageMobileDevices], [pageAlerts, pageMobileAlerts], [pageTickets, pageMobileTickets]]);
+const MOBILE_TITLES = new Map([[pageDashboard, 'Home']]);
+
+function renderAppShell() {
+  $('#root').innerHTML = `<div class="mapp">
+    <header class="m-appbar">
+      <button type="button" class="m-icon-btn m-back hidden" data-action="m-back" aria-label="Back">${mi(MI.back)}</button>
+      <span class="m-brand"><img src="/favicon.svg" alt=""></span>
+      <h1 id="page-title" class="m-title"></h1>
+      <button type="button" class="m-icon-btn" data-action="palette" aria-label="Search">${mi(MI.search)}</button>
+      <button type="button" class="m-icon-btn bell" data-action="bell" aria-label="Notifications">${mi(MI.bell)}<span class="badge bad hidden" id="bell-n"></span></button>
+    </header>
+    <div class="m-ptr" id="m-ptr" aria-hidden="true">${mi(MI.refresh, 20)}</div>
+    <main id="view" class="m-view"></main>
+    <nav class="m-tabbar" aria-label="Main">${M_TABS.map(([h, l, icon, badgeId]) => `<a href="${h}" class="m-tab" data-tab="${h}">${mi(MI[icon], 24)}<span class="m-tab-l">${l}</span>${badgeId ? `<span class="m-tab-badge hidden" id="${badgeId}"></span>` : ''}</a>`).join('')}</nav>
+  </div>`;
+  $('.m-tabbar').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-tab]');
+    if (!t) return;
+    haptic();
+    // tapping the tab you are on scrolls back to the top, like native apps
+    if (t.classList.contains('active') && M_ROOTS.has(location.hash || '#/')) { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+  });
+  updateAlertBadge();
+  setInterval(guard(updateAlertBadge), 30000);
+  guard(updateTicketBadge)();
+  setInterval(guard(updateTicketBadge), 60000);
+  startBell();
+  initPullToRefresh();
+  try { window.HostPilotApp?.signedIn(state.user.username); } catch { /* older app */ }
+}
+
+/** Called by router() in app mode: active bottom tab, back arrow, and no sheet left over from the last page. */
+function appChrome(hash) {
+  closeSheet(true);
+  state.mRedraw = null;
+  // a new page starts at the top (the desktop has a scrolling sidebar layout; here the whole document scrolls)
+  if (hash !== state.mLastHash) window.scrollTo(0, 0);
+  state.mLastHash = hash;
+  const h =hash === '' || hash === '#' ? '#/' : hash;
+  let tab = h === '#/' ? '#/' : M_TABS.slice(1).find(([t]) => h === t || h.startsWith(`${t}/`))?.[0];
+  if (!tab && MORE_GROUPS.some(([, items]) => items.some(([t]) => h === t || h.startsWith(`${t}/`)))) tab = '#/more';
+  $$('.m-tab').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
+  $('.m-back')?.classList.toggle('hidden', M_ROOTS.has(h));
+}
+
+// ---- bottom sheets ----
+function actionSheet(title, items) {
+  closeSheet(true);
+  const wrap = document.createElement('div');
+  wrap.className = 'm-sheet-wrap';
+  wrap.innerHTML = `<div class="m-sheet-scrim"></div><div class="m-sheet" role="dialog" aria-modal="true"><div class="m-grab"></div>
+    ${title ? `<div class="m-sheet-title">${esc(title)}</div>` : ''}
+    <div class="m-sheet-list">${items.map((it, i) => (it === '-' ? '<div class="m-sheet-sep"></div>'
+    : it.html ? `<div class="m-sheet-html">${it.html}</div>`
+    : `<button type="button" class="m-sheet-item${it.danger ? ' danger' : ''}" data-i="${i}" ${it.disabled ? 'disabled' : ''}>${it.icon ? `<span class="m-sheet-ic">${it.icon}</span>` : '<span class="m-sheet-ic"></span>'}<span class="m-sheet-l">${esc(it.label)}${it.hint ? `<span class="small muted">${esc(it.hint)}</span>` : ''}</span></button>`)).join('')}</div>
+    <button type="button" class="m-sheet-cancel">Cancel</button></div>`;
+  document.body.append(wrap);
+  const sheet = $('.m-sheet', wrap);
+  requestAnimationFrame(() => requestAnimationFrame(() => wrap.classList.add('open')));
+  wrap.addEventListener('click', (e) => {
+    if (e.target.classList.contains('m-sheet-scrim') || e.target.closest('.m-sheet-cancel')) { closeSheet(); return; }
+    const b = e.target.closest('button[data-i]');
+    if (!b || b.disabled) return;
+    const it = items[Number(b.dataset.i)];
+    haptic();
+    closeSheet();
+    if (it.href) location.hash = it.href;
+    else guard(it.run)();
+  });
+  sheetDrag(sheet, () => closeSheet());
+  return wrap;
+}
+function closeSheet(now = false) {
+  const open = $$('.m-sheet-wrap');
+  if (now) { open.forEach((w) => w.remove()); return open.length > 0; }
+  const w = open.find((x) => !x.classList.contains('closing'));
+  if (!w) return false;
+  const s = $('.m-sheet', w);
+  if (s) s.style.transform = '';
+  w.classList.remove('open'); w.classList.add('closing');
+  setTimeout(() => w.remove(), 240);
+  return true;
+}
+/** Drag a sheet down by its handle / title bar to close it. */
+function sheetDrag(sheet, onClose) {
+  let y0 = null, dy = 0;
+  sheet.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || !e.target.closest('.m-grab, .m-sheet-title, .modal-head')) return;
+    if (e.target.closest('button, a, input, select')) return;
+    y0 = e.touches[0].clientY; dy = 0; sheet.style.transition = 'none';
+  }, { passive: true });
+  sheet.addEventListener('touchmove', (e) => {
+    if (y0 == null) return;
+    dy = Math.max(0, e.touches[0].clientY - y0);
+    sheet.style.transform = `translateY(${dy}px)`;
+  }, { passive: true });
+  const end = () => {
+    if (y0 == null) return;
+    y0 = null; sheet.style.transition = '';
+    if (dy > 90) onClose(); else sheet.style.transform = '';
+  };
+  sheet.addEventListener('touchend', end);
+  sheet.addEventListener('touchcancel', end);
+}
+/** openModal() in app mode: the dialog becomes a bottom sheet with a drag handle. */
+function mobileSheetify(m) {
+  if (!m) return;
+  m.insertAdjacentHTML('afterbegin', '<div class="m-grab"></div>');
+  sheetDrag(m, () => closeModal());
+}
+
+// the Android app calls this on the hardware Back button: true = handled here, false = it goes back in history
+window.hpAppBack = () => {
+  if (closeSheet()) return true;
+  if ($('#modal-root')?.children.length) { closeModal(); return true; }
+  const pm = $('.popmenu');
+  if (pm) { pm.remove(); return true; }
+  return false;
+};
+if (APP_MODE) document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+
+// ---- pull to refresh ----
+const PTR_PAGES = /^#\/(?:devices(?:\/[^/]+(?:\/(?:overview|alerts|software|history|jobs|tickets|updates|hardware|users))?)?|alerts|tickets|clients(?:\/\d+)?|contacts|jobs|monitors|software|network|patching|roles|policies|scripts|automation|warranty|docs|more)?$/;
+let ptrReady = false;
+function initPullToRefresh() {
+  if (ptrReady) return;
+  ptrReady = true;
+  let y0 = null, d = 0, busy = false;
+  const ind = () => $('#m-ptr');
+  const reset = () => { const p = ind(); if (p) { p.className = 'm-ptr'; p.style.transform = ''; } };
+  const top = () => (document.scrollingElement || document.documentElement).scrollTop;
+  document.addEventListener('touchstart', (e) => {
+    y0 = null;
+    if (busy || e.touches.length !== 1 || top() > 0 || !state.user || !PTR_PAGES.test(location.hash || '#/')) return;
+    if ($('#modal-root')?.children.length || $('.m-sheet-wrap')) return;
+    if (e.target.closest('input, textarea, select, [contenteditable], .osm, .tabs, .m-chips, .chatlog, .m-tabbar')) return;
+    y0 = e.touches[0].clientY; d = 0;
+  }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    if (y0 == null) return;
+    const dy = e.touches[0].clientY - y0;
+    const p = ind();
+    if (!p) return;
+    if (dy <= 0 || top() > 0) { d = 0; reset(); return; }
+    d = Math.min(110, dy * 0.5);
+    p.classList.add('show');
+    p.classList.toggle('ready', d >= 64);
+    p.style.transform = `translateY(${d}px) rotate(${d * 3}deg)`;
+  }, { passive: true });
+  const end = async () => {
+    if (y0 == null) return;
+    y0 = null;
+    const p = ind();
+    if (!p || d < 64) { reset(); return; }
+    busy = true; haptic();
+    p.classList.add('spin'); p.style.transform = 'translateY(64px)';
+    try { await (state.mRedraw ? guard(state.mRedraw)() : router()); }
+    finally { busy = false; setTimeout(reset, 150); }
+  };
+  document.addEventListener('touchend', end);
+  document.addEventListener('touchcancel', () => { y0 = null; reset(); });
+}
+
+// ---- small pieces ----
+const mTone = (sev) => (sev === 'critical' ? 'bad' : sev === 'warning' ? 'warn' : 'info');
+const mBar = (label, v) => `<div class="m-bar"><span class="m-bar-l">${label}</span><span class="m-bar-n">${v == null ? '—' : `${Math.round(v)}%`}</span>
+  <span class="m-bar-t"><i class="${v >= 90 ? 'bad' : v >= 75 ? 'warn' : ''}" style="width:${v == null ? 0 : Math.max(0, Math.min(100, v))}%"></i></span></div>`;
+const mRow = ({ href = '', job = '', tone = 'info', icon, title, sub = '', end = '' }) => `<${href ? `a href="${esc(href)}"` : `div${job ? ` data-job="${esc(job)}"` : ''}`} class="m-row">
+  <span class="m-row-ic ${tone}">${mi(icon, 20)}</span><span class="m-row-main"><span class="m-row-t">${title}</span>${sub ? `<span class="m-row-s">${sub}</span>` : ''}</span>
+  ${end ? `<span class="m-row-end">${end}</span>` : ''}</${href ? 'a' : 'div'}>`;
+const mChips = (chips, cur) => chips.map(([k, l, n]) => `<button type="button" class="m-chipbtn${k === cur ? ' on' : ''}" data-chip="${esc(k)}">${esc(l)}${n != null ? `<span class="m-chip-n">${n}</span>` : ''}</button>`).join('');
+const isServerish = (a) => ['linux', 'pfsense', 'busybox'].includes(a.platform) || /server/i.test(a.os_name || '') || a.device_class === 'server';
+
+/** Renders the first 60 items, then 60 more whenever the end of the list scrolls into view. */
+function mRenderList(box, items, render, empty) {
+  const shown = Math.max(60, Number(box.dataset.shown) || 60);
+  box.innerHTML = items.length
+    ? items.slice(0, shown).map(render).join('') + (items.length > shown ? `<button type="button" class="m-loadmore" data-more>Show more (${items.length - shown} left)</button>` : '')
+    : `<div class="m-empty">${empty}</div>`;
+  const more = $('[data-more]', box);
+  if (!more) return;
+  let done = false, io = null;
+  const go = () => { if (done) return; done = true; io?.disconnect(); box.dataset.shown = String(shown + 60); mRenderList(box, items, render, empty); };
+  more.addEventListener('click', go);
+  if ('IntersectionObserver' in window) {
+    io = new IntersectionObserver((es) => { if (es.some((x) => x.isIntersecting)) go(); }, { rootMargin: '600px 0px' });
+    io.observe(more);
+    state.pageAbort?.signal.addEventListener('abort', () => io.disconnect(), { once: true });
+  }
+}
+
+// ---- Home ----
+async function pageMobileHome(view) {
+  const nav = state.pageAbort;
+  const load = async () => {
+    const [d, agents, alerts, meta, approvals] = await Promise.all([
+      api('GET', '/api/dashboard'), api('GET', '/api/agents'), api('GET', '/api/alerts?status=active'),
+      loadTicketMeta().catch(() => null), can('tech') ? api('GET', '/api/approvals').catch(() => null) : Promise.resolve(null)]);
+    if (nav !== state.pageAbort) return;
+    const t = d.totals, h = new Date().getHours();
+    const crit = alerts.filter((a) => a.severity === 'critical');
+    const warn = alerts.length - crit.length;
+    const offServers = agents.filter((a) => !a.online && !a.maintenance && isServerish(a)).sort((x, y) => (y.last_seen || 0) - (x.last_seen || 0));
+    const tile = (tone, icon, value, label, sub, href, preset = '') => `<a class="m-tile ${tone}" href="${href}" ${preset}><span class="m-tile-ic">${mi(icon, 20)}</span>
+      <span class="m-tile-v">${value}</span><span class="m-tile-l">${label}</span>${sub ? `<span class="m-tile-s">${sub}</span>` : ''}</a>`;
+    const attention = [
+      ...crit.slice(0, 5).map((a) => mRow({ href: `#/devices/${a.agent_id}/alerts`, tone: 'bad', icon: MI.alerts, title: esc(a.hostname), sub: esc(a.message), end: esc(fmtAgo(a.created_at)) })),
+      ...offServers.slice(0, 5).map((a) => mRow({ href: `#/devices/${a.id}`, tone: 'muted', icon: MI.server, title: esc(a.hostname), sub: `Server offline${a.client_name ? ` · ${esc(a.client_name)}` : ''}`, end: esc(fmtAgo(a.last_seen)) })),
+      ...(d.failed_jobs || []).map((j) => mRow({ job: j.id, tone: 'warn', icon: MI.x, title: esc(j.name), sub: `${esc(j.hostname)} · ${esc(j.status)}`, end: esc(fmtAgo(j.created_at)) })),
+    ];
+    view.innerHTML = `<div class="m-hello"><h2>${h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'}, ${esc(state.user.username)}</h2>
+        <div class="small muted">${esc(new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' }))} · ${plural(t.devices, 'device')}</div></div>
+      ${t.devices === 0 ? `<div class="m-card"><strong>Get started</strong><p class="small muted" style="margin:6px 0 0">Create a client under More → Clients, then run its installer on your computers. They appear here within a minute.</p></div>` : ''}
+      <div class="m-tiles">
+        ${tile('ok', MI.online, t.online, 'Online', `of ${t.devices} devices`, '#/devices', 'data-mdf="online"')}
+        ${tile(t.offline ? 'bad' : 'muted', MI.offline, t.offline, 'Offline', t.maintenance ? `${t.maintenance} in maintenance` : '', '#/devices', 'data-mdf="offline"')}
+        ${tile(crit.length ? 'bad' : alerts.length ? 'warn' : 'ok', MI.alerts, alerts.length, 'Open alerts', `<b class="bad-text">${crit.length}</b> critical · ${warn} other`, '#/alerts', 'data-maf="open"')}
+        ${meta ? tile(meta.counts.mine ? 'info' : 'muted', MI.tickets, meta.counts.mine, 'My tickets', `${meta.counts.new} new · ${meta.counts.unassigned} unassigned`, '#/tickets', 'data-mtf="mine"') : ''}
+        ${approvals ? tile(approvals.length ? 'warn' : 'muted', MI.approve, approvals.length, 'Waiting approval', 'scripts to approve', '#/jobs') : ''}
+        ${tile((d.failed_jobs || []).length ? 'warn' : 'muted', MI.jobs, (d.jobs_24h.failed || 0) + (d.jobs_24h.timeout || 0) + (d.jobs_24h.lost || 0), 'Failed jobs', 'last 24 hours', '#/jobs')}
+      </div>
+      <div class="m-sec"><h3>Needs attention</h3></div>
+      <div class="m-group">${attention.join('') || `<div class="m-allclear"><span class="m-row-ic ok">${mi(MI.check, 20)}</span><div><strong>All clear</strong><div class="small muted">No critical alerts, offline servers or failed jobs.</div></div></div>`}</div>
+      <div class="m-sec"><h3>Recent alerts</h3><a href="#/alerts" class="small">See all</a></div>
+      <div class="m-group">${d.recent_alerts.slice(0, 6).map((a) => mRow({ href: `#/devices/${a.agent_id}/alerts`, tone: mTone(a.severity), icon: MI.alerts, title: esc(a.hostname), sub: esc(a.message), end: esc(fmtAgo(a.created_at)) })).join('')
+        || `<div class="m-allclear"><span class="m-row-ic ok">${mi(MI.check, 20)}</span><div><strong>No active alerts</strong></div></div>`}</div>
+      <div class="small muted m-updated">Updated ${new Date(d.generated_at).toLocaleTimeString()}</div>`;
+  };
+  view.addEventListener('click', (e) => {
+    const p = e.target.closest('[data-mdf],[data-maf],[data-mtf]');
+    if (!p) return;
+    if (p.dataset.mdf) state.mDev = { ...(state.mDev || { q: '' }), chip: p.dataset.mdf };
+    if (p.dataset.maf) state.mAl = { chip: p.dataset.maf };
+    if (p.dataset.mtf) state.mTk = { ...(state.mTk || { q: '' }), chip: p.dataset.mtf };
+  }, { signal: state.pageAbort.signal });
+  await load();
+  state.mRedraw = load;
+  every(30000, load);
+}
+
+// ---- Devices ----
+async function pageMobileDevices(view) {
+  const f = state.mDev || (state.mDev = { q: '', chip: 'all' });
+  view.innerHTML = `<div class="m-sticky"><label class="m-search">${mi(MI.search, 18)}<input type="search" id="md-q" placeholder="Search name, IP, user, serial…" value="${esc(f.q)}" autocomplete="off" spellcheck="false"></label>
+      <div class="m-chips" id="md-chips"></div></div>
+    <div class="m-count small muted" id="md-count"></div>
+    <div class="m-list" id="md-list"><div class="m-empty">Loading…</div></div>`;
+  let agents = [];
+  const list = $('#md-list');
+  const match = (a) => {
+    const c = f.chip;
+    if (c === 'online' && !a.online) return false;
+    if (c === 'offline' && a.online) return false;
+    if (c === 'alerts' && !a.open_alerts) return false;
+    if (c.startsWith('p:') && a.platform !== c.slice(2)) return false;
+    const q = f.q.trim().toLowerCase();
+    if (q) {
+      const hay = [a.hostname, a.id, ...DEV_COLS.map((x) => x.text(a)), a.maintenance ? 'maintenance' : '', a.open_alerts ? 'alerts' : ''].join(' ').toLowerCase();
+      if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
+    }
+    return true;
+  };
+  const card = (a) => `<a class="m-card m-dev" href="#/devices/${esc(a.id)}">
+    <div class="m-dev-top">${statusDot(a)}<span class="m-dev-host">${esc(a.hostname)}</span>${a.open_alerts ? `<span class="m-pill bad">${mi(MI.alerts, 13)}${a.open_alerts}</span>` : ''}${a.maintenance ? '<span class="m-pill warn">maint.</span>' : ''}</div>
+    <div class="m-dev-sub"><span class="os">${ICONS[a.platform] || ''}${esc(a.os_name || PLATFORM_NAME[a.platform] || a.platform || '')}</span>${a.client_name ? `<span class="muted"> · ${esc(a.client_name)}</span>` : ''}</div>
+    ${a.online ? `<div class="m-bars">${mBar('CPU', a.cpu_pct)}${mBar('Memory', a.mem_pct)}${mBar('Disk', a.disk_pct)}</div>`
+    : `<div class="m-dev-off small muted">Offline · last seen ${esc(fmtAgo(a.last_seen))}</div>`}</a>`;
+  const draw = () => {
+    const plats = [...new Set(agents.map((a) => a.platform))].filter((p) => PLATFORM_NAME[p]);
+    const n = (fn) => agents.filter(fn).length;
+    const chips = [['all', 'All', agents.length], ['online', 'Online', n((a) => a.online)], ['offline', 'Offline', n((a) => !a.online)], ['alerts', 'With alerts', n((a) => a.open_alerts)],
+      ...plats.map((p) => [`p:${p}`, PLATFORM_NAME[p], n((a) => a.platform === p)])];
+    if (!chips.some(([k]) => k === f.chip)) f.chip = 'all';
+    $('#md-chips').innerHTML = mChips(chips, f.chip);
+    const items = agents.filter(match);
+    $('#md-count').textContent = `${items.length} of ${plural(agents.length, 'device')}`;
+    mRenderList(list, items, card, agents.length ? 'No devices match' : 'No devices yet. Add a client under More → Clients and install the agent.');
+  };
+  const nav = state.pageAbort;
+  const load = async () => { const r = await api('GET', '/api/agents'); if (nav !== state.pageAbort) return; agents = r; draw(); };
+  $('#md-q').addEventListener('input', (e) => { f.q = e.target.value; delete list.dataset.shown; draw(); });
+  $('#md-chips').addEventListener('click', (e) => {
+    const c = e.target.closest('[data-chip]');
+    if (!c || c.dataset.chip === f.chip) return;
+    haptic(); f.chip = c.dataset.chip; delete list.dataset.shown; draw();
+    window.scrollTo({ top: 0 });
+  });
+  await load();
+  state.mRedraw = load;
+  every(30000, load);
+}
+
+// ---- Alerts ----
+const M_ALERT_CHIPS = [['open', 'Open', 'active'], ['mine', 'Mine', 'mine'], ['critical', 'Critical', 'active'], ['snoozed', 'Snoozed', 'snoozed'], ['resolved', 'Resolved', 'resolved']];
+async function pageMobileAlerts(view) {
+  const f = state.mAl || (state.mAl = { chip: 'open' });
+  view.innerHTML = `<div class="m-sticky"><div class="m-chips" id="ma-chips">${mChips(M_ALERT_CHIPS.map(([k, l]) => [k, l]), f.chip)}</div></div>
+    <div class="m-list" id="ma-list"><div class="m-empty">Loading…</div></div>`;
+  const list = $('#ma-list');
+  const nav = state.pageAbort;
+  const card = (al) => {
+    const tone = mTone(al.severity);
+    const meta = [esc(al.type), al.client_name ? esc(al.client_name) : '', al.status !== 'open' ? badge(al.status) : '', al.assigned_to ? `${mi(MI.user, 12)} ${esc(al.assigned_to)}` : '',
+      al.snooze_until > Date.now() ? `snoozed until ${esc(fmtDate(al.snooze_until))}` : '', al.resolved_at ? `resolved ${esc(fmtAgo(al.resolved_at))}` : ''].filter(Boolean).join(' · ');
+    return `<div class="m-card m-alert ${tone}" data-href="#/devices/${esc(al.agent_id)}/alerts">
+      <div class="m-alert-top"><span class="m-sev">${esc(al.severity)}</span><strong class="m-alert-host">${esc(al.hostname)}</strong><span class="m-alert-time">${esc(fmtAgo(al.created_at))}</span></div>
+      <div class="m-alert-msg">${esc(al.message)}</div>${meta ? `<div class="m-alert-meta">${meta}</div>` : ''}
+      ${can('tech') ? `<button type="button" class="m-card-more" data-action="m-alert" data-id="${al.id}" aria-label="Alert actions">${mi(MI.more)}</button>` : ''}</div>`;
+  };
+  const draw = async () => {
+    const st = (M_ALERT_CHIPS.find(([k]) => k === f.chip) || M_ALERT_CHIPS[0])[2];
+    let items = await api('GET', `/api/alerts?status=${st}`);
+    if (nav !== state.pageAbort) return;
+    if (f.chip === 'critical') items = items.filter((a) => a.severity === 'critical');
+    state.mAlerts = new Map(items.map((a) => [String(a.id), a]));
+    mRenderList(list, items, card, f.chip === 'resolved' ? 'No resolved alerts' : `${mi(MI.check, 28)}<div>No alerts here</div>`);
+  };
+  $('#ma-chips').addEventListener('click', guard(async (e) => {
+    const c = e.target.closest('[data-chip]');
+    if (!c || c.dataset.chip === f.chip) return;
+    haptic(); f.chip = c.dataset.chip;
+    $$('[data-chip]', $('#ma-chips')).forEach((b) => b.classList.toggle('on', b === c));
+    delete list.dataset.shown;
+    await draw();
+  }));
+  await draw();
+  state.mRedraw = draw;
+  every(20000, draw);
+}
+
+// ---- Tickets ----
+const M_TICKET_CHIPS = [['mine', 'Mine', { status: 'active', assignee: 'me' }], ['open', 'Open', { status: 'active' }], ['unassigned', 'Unassigned', { status: 'active', assignee: '-' }], ['all', 'All', { status: 'all' }]];
+async function pageMobileTickets(view) {
+  const f = state.mTk || (state.mTk = { chip: 'mine', q: '' });
+  view.innerHTML = `<div class="m-sticky"><label class="m-search">${mi(MI.search, 18)}<input type="search" id="mt-q" placeholder="Search subject, #number, device…" value="${esc(f.q || '')}" autocomplete="off"></label>
+      <div class="m-chips" id="mt-chips">${mChips(M_TICKET_CHIPS.map(([k, l]) => [k, l]), f.chip)}</div></div>
+    <div class="m-list" id="mt-list"><div class="m-empty">Loading…</div></div>
+    ${can('tech') ? `<button type="button" class="m-fab" data-action="new-ticket" aria-label="New ticket">${mi(MI.plus, 26)}</button>` : ''}`;
+  const list = $('#mt-list');
+  const nav = state.pageAbort;
+  const card = (t) => `<a class="m-card m-ticket" href="#/tickets/${Number(t.id)}">
+    <div class="m-tk-top"><span class="mono small muted">#${Number(t.id)}</span><span class="small muted">${esc(fmtAgo(t.updated_at))}</span></div>
+    <div class="m-tk-subj">${esc(t.subject)}</div>
+    <div class="m-tk-sub">${[t.client_name ? esc(t.client_name) : '', t.hostname ? esc(t.hostname) : '', t.contact_name ? esc(t.contact_name) : ''].filter(Boolean).join(' · ') || '&nbsp;'}</div>
+    <div class="m-tk-chips">${tStatus(t.status)}${tPrio(t.priority)}${t.last_customer_reply && t.last_customer_reply >= t.updated_at - 1000 && ['open', 'pending'].includes(t.status) ? '<span class="badge info">customer replied</span>' : ''}
+      <span class="m-tk-who">${t.assignee ? `${mi(MI.user, 13)} ${esc(t.assignee)}` : 'Unassigned'}</span>${t.comments ? `<span class="m-tk-who">${mi(MI.message, 13)} ${Number(t.comments)}</span>` : ''}</div></a>`;
+  const draw = async () => {
+    const preset = (M_TICKET_CHIPS.find(([k]) => k === f.chip) || M_TICKET_CHIPS[0])[2];
+    const qs = new URLSearchParams(Object.entries({ ...preset, q: (f.q || '').trim() }).filter(([, v]) => v));
+    const items = await api('GET', `/api/tickets?${qs}`);
+    if (nav !== state.pageAbort) return;
+    mRenderList(list, items, card, f.chip === 'mine' ? 'Nothing assigned to you. Nice.' : 'No tickets');
+  };
+  let tmr;
+  $('#mt-q').addEventListener('input', (e) => { f.q = e.target.value; clearTimeout(tmr); tmr = setTimeout(() => { delete list.dataset.shown; guard(draw)(); }, 250); });
+  $('#mt-chips').addEventListener('click', guard(async (e) => {
+    const c = e.target.closest('[data-chip]');
+    if (!c || c.dataset.chip === f.chip) return;
+    haptic(); f.chip = c.dataset.chip;
+    $$('[data-chip]', $('#mt-chips')).forEach((b) => b.classList.toggle('on', b === c));
+    delete list.dataset.shown;
+    await draw();
+  }));
+  await draw();
+  state.mRedraw = draw;
+  every(30000, draw);
+}
+
+// ---- More ----
+async function pageMore(view) {
+  const row = ([href, label, icon, badgeId]) => `<a class="m-li" href="${href}"><span class="m-li-ic">${mi(MI[icon], 20)}</span><span class="m-li-l">${esc(label)}</span>
+    ${badgeId ? `<span class="m-tab-badge hidden" id="${badgeId}"></span>` : ''}<span class="m-li-chev">${mi(MI.chevron, 18)}</span></a>`;
+  const btn = (action, label, icon, cls = '') => `<button type="button" class="m-li ${cls}" data-action="${action}"><span class="m-li-ic">${mi(MI[icon], 20)}</span><span class="m-li-l">${esc(label)}</span><span class="m-li-chev">${mi(MI.chevron, 18)}</span></button>`;
+  const u = state.user;
+  view.innerHTML = `<div class="m-profile"><div class="m-avatar">${esc((u.username || '?').slice(0, 1))}</div>
+      <div class="m-profile-t"><div class="m-profile-n">${esc(u.username)}</div><div class="small muted">${esc(u.role)}${u.limited ? ' · limited to some clients' : ''}</div></div></div>
+    ${MORE_GROUPS.map(([g, items]) => {
+    const vis = items.filter(([h]) => !hiddenForMe(h));
+    return vis.length ? `<div class="m-group-t">${esc(g)}</div><div class="m-group">${vis.map(row).join('')}</div>` : '';
+  }).join('')}
+    <div class="m-group-t">App</div><div class="m-group">
+      ${can('tech') ? btn('new-menu', 'Create new…', 'plus') : ''}
+      ${btn('m-notify', 'Notification settings', 'notify')}
+      ${btn('m-prefs', 'Theme & preferences', 'prefs')}
+      ${row(['#/settings/account', 'My account & two-factor', 'key'])}
+      ${window.HostPilotApp ? '' : btn('m-desktop', 'Switch to desktop view', 'desktop')}
+    </div>
+    <div class="m-group" style="margin-top:18px">${btn('logout', 'Sign out', 'logout', 'danger')}</div>
+    <div class="m-updated small muted">HostPilot RMM · ${esc(location.host)}</div>`;
+  if (can('tech')) updateChatBadge();
+}
+
+// ---- device page header ----
+const M_DEV_ICON = { wake: 'power', reboot: 'reboot', shutdown: 'power', 'run-on': 'play', 'refresh-inv': 'refresh', message: 'message', unlock: 'unlock', ring: 'ring', locate: 'locate', lock: 'lock', watch: 'watch' };
+/** Device page in app mode: a compact header card, and the header's many buttons in one "Actions" bottom sheet. */
+function mobileDeviceHead(view, a) {
+  const head = $('.page-head', view);
+  if (!head) return;
+  $('#page-title').textContent = a.hostname;
+  const src = $$('.row > a.btn, .row > button.btn', head);
+  const st = a.maintenance ? ['Maintenance', 'warn'] : a.online ? ['Online', 'ok'] : ['Offline', 'bad'];
+  const card = document.createElement('div');
+  card.className = 'm-devhead';
+  card.innerHTML = `<div class="m-devhead-top"><span class="m-os-ic">${ICONS[a.platform] || mi(MI.devices)}</span>
+      <div class="m-devhead-name"><div class="m-devhead-host">${esc(a.hostname)}</div><div class="small muted">${esc(a.os_name || PLATFORM_NAME[a.platform] || a.platform || '')}</div></div>
+      <span class="m-chip ${st[1]}">${st[0]}</span></div>
+    <div class="m-devhead-meta">
+      <div><span class="muted">Client</span>${a.client_name ? `<a href="#/clients/${Number(a.client_id)}">${esc(a.client_name)}</a>` : 'No client'}</div>
+      <div><span class="muted">Type</span><span>${classBadge(a.device_class)}</span></div>
+      <div><span class="muted">Last seen</span>${a.online ? 'Now' : esc(fmtAgo(a.last_seen))}</div>
+      ${a.logged_user ? `<div><span class="muted">Signed in</span>${esc(a.logged_user)}</div>` : `<div><span class="muted">IP</span>${esc((a.ip_addrs || [])[0] || '—')}</div>`}
+    </div>${a.privacy_mode ? `<div class="small" style="margin-bottom:10px">${privacyBadge(a).replace(/^ · /, '')}</div>` : ''}
+    ${src.length ? `<button type="button" class="btn primary m-actions-btn">${mi(MI.more, 20)} Actions</button>` : ''}`;
+  const keep = document.createElement('div');
+  keep.hidden = true;
+  keep.append(...src); // kept in the page so their data-action handlers run exactly as on the desktop
+  card.append(keep);
+  head.replaceWith(card);
+  $('.m-actions-btn', card)?.addEventListener('click', () => actionSheet(a.hostname, src.map((b) => {
+    const href = b.getAttribute('href') || '';
+    const key = ['android-cmd', 'device-cmd'].includes(b.dataset.action) ? b.dataset.cmd : b.dataset.action || (href.includes('remote.html') ? 'remote' : href.includes('terminal') ? 'terminal' : 'play');
+    return { label: b.textContent.replace(/^[^\p{L}\p{N}]+/u, '').trim(), icon: mi(MI[M_DEV_ICON[key] || key] || MI.play, 20), disabled: b.disabled, hint: b.disabled ? b.title : '', run: () => b.click() };
+  })));
+  const tabs = $('.tabs', view), act = $('.tabs a.active', view);
+  if (tabs && act) tabs.scrollLeft = act.offsetLeft - tabs.clientWidth / 2 + act.offsetWidth / 2;
+}
+
+Object.assign(ACTIONS, {
+  'm-back': () => { haptic(); if (history.length > 1) history.back(); else location.hash = '#/'; },
+  'm-prefs': () => preferencesModal(),
+  'm-desktop': () => { try { localStorage.removeItem('hp-app-mode'); } catch { /* storage blocked */ } location.href = `${location.pathname}?app=0${location.hash}`; },
+  'm-notify': () => {
+    const app = window.HostPilotApp;
+    if (!app) { toast('Notification settings are in the HostPilot Android app', 'error'); return; }
+    try { if (app.notificationSettings) app.notificationSettings(); else app.openSettings(); } catch { /* older app */ }
+  },
+  'm-alert': (el) => {
+    const al = state.mAlerts?.get(el.dataset.id);
+    if (!al) return;
+    const act = async (op, body, msg) => { await api('POST', `/api/alerts/${al.id}/${op}`, body); toast(msg); updateAlertBadge().catch(() => {}); await (state.mRedraw || router)(); };
+    const snoozed = al.snooze_until > Date.now();
+    actionSheet(`${al.hostname}: ${al.message}`.slice(0, 120), [
+      ...(al.status === 'open' ? [{ label: 'Acknowledge', icon: mi(MI.eye, 20), run: () => act('ack', undefined, 'Acknowledged') }] : []),
+      ...(al.status !== 'resolved' ? [{ label: 'Resolve', icon: mi(MI.check, 20), run: () => act('resolve', undefined, 'Resolved') }] : []),
+      ...(al.status !== 'resolved' ? [[60, '1 hour'], [240, '4 hours'], [1440, '1 day'], [10080, '1 week']].map(([m, l]) => ({ label: `Snooze ${l}`, icon: mi(MI.snooze, 20), run: () => act('snooze', { minutes: m }, `Snoozed for ${l}`) })) : []),
+      ...(snoozed ? [{ label: 'Wake up (unsnooze)', icon: mi(MI.bell, 20), run: () => act('snooze', { minutes: 0 }, 'Back in the active list') }] : []),
+      ...(al.status !== 'resolved' ? [al.assigned_to === state.user.username
+        ? { label: 'Unassign', icon: mi(MI.user, 20), run: () => act('assign', { username: '' }, 'Unassigned') }
+        : { label: 'Assign to me', icon: mi(MI.user, 20), run: () => act('assign', { username: state.user.username }, 'Assigned to you') }] : []),
+      '-',
+      { label: 'Open a ticket', icon: mi(MI.tickets, 20), run: async () => { const t = await api('POST', `/api/tickets/from-alert/${al.id}`); toast(`Ticket #${t.id}`); location.hash = `#/tickets/${t.id}`; } },
+      { label: 'Open device', icon: mi(MI.devices, 20), href: `#/devices/${al.agent_id}` },
+    ]);
+  },
+});
 
 // ---------------- boot ----------------
 (async () => {

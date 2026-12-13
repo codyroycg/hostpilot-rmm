@@ -18,7 +18,11 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.HapticFeedbackConstants;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.SslErrorHandler;
@@ -51,6 +55,7 @@ public class MainActivity extends Activity {
     private boolean loadFailed;
     private ValueCallback<Uri[]> fileCallback;
     private Runnable pendingDownload;
+    private boolean backPending;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -63,7 +68,7 @@ public class MainActivity extends Activity {
             return;
         }
         Notifier.ensureChannels(this);
-        getWindow().setNavigationBarColor(Color.parseColor("#0F1419"));
+        styleSystemBars();
 
         FrameLayout root = new FrameLayout(this);
         web = new WebView(this);
@@ -76,6 +81,25 @@ public class MainActivity extends Activity {
         configureWebView();
         if (state == null || web.restoreState(state) == null) web.loadUrl(urlFor(getIntent()));
         Notifier.IO.execute(() -> Notifier.schedule(getApplicationContext()));
+    }
+
+    /** Status and navigation bar in the console's dark colour, with light icons. */
+    @SuppressWarnings("deprecation")
+    private void styleSystemBars() {
+        Window w = getWindow();
+        int dark = Color.parseColor("#0F1419");
+        w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        w.setStatusBarColor(dark);
+        w.setNavigationBarColor(dark);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = w.getInsetsController();
+            if (c != null) c.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        } else {
+            View d = w.getDecorView();
+            d.setSystemUiVisibility(d.getSystemUiVisibility()
+                    & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
     }
 
     private String urlFor(Intent intent) {
@@ -272,6 +296,20 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> startActivity(new Intent(MainActivity.this, SettingsActivity.class)));
         }
 
+        /** Opens the native notification settings. */
+        @JavascriptInterface
+        public void notificationSettings() {
+            runOnUiThread(() -> startActivity(new Intent(MainActivity.this, SettingsActivity.class)));
+        }
+
+        /** A short tap of vibration (uses the phone's touch-feedback setting; needs no permission). */
+        @JavascriptInterface
+        public void haptic() {
+            runOnUiThread(() -> {
+                if (web != null) web.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            });
+        }
+
         @JavascriptInterface
         public String version() {
             return BuildConfig.VERSION_NAME;
@@ -320,8 +358,19 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (web != null && errorView.getVisibility() != View.VISIBLE && web.canGoBack()) web.goBack();
-        else super.onBackPressed();
+        if (web == null || errorView.getVisibility() == View.VISIBLE) {
+            super.onBackPressed();
+            return;
+        }
+        if (backPending) return;
+        backPending = true;
+        // the console closes an open sheet / menu / dialog first (window.hpAppBack returns true when it did)
+        web.evaluateJavascript("window.hpAppBack ? window.hpAppBack() : false", result -> {
+            backPending = false;
+            if ("true".equals(result)) return;
+            if (web != null && web.canGoBack()) web.goBack();
+            else MainActivity.super.onBackPressed();
+        });
     }
 
     @Override

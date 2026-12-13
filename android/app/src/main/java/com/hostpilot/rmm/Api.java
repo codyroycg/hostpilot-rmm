@@ -1,5 +1,6 @@
 package com.hostpilot.rmm;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -51,7 +52,10 @@ final class Api {
             String text = in == null ? "" : readAll(in);
             JSONObject j;
             try {
-                j = text.isEmpty() ? new JSONObject() : new JSONObject(text);
+                // a JSON array answer (lists such as /api/mobile/clients) comes back as {"items": [...]}
+                String trimmed = text.trim();
+                j = trimmed.isEmpty() ? new JSONObject()
+                        : trimmed.startsWith("[") ? new JSONObject().put("items", new JSONArray(trimmed)) : new JSONObject(trimmed);
             } catch (JSONException e) {
                 // not an HttpError: a proxy's HTML 401 page must not look like HostPilot's "Not signed in"
                 throw new IOException("That address answered, but it isn't a HostPilot server (HTTP " + code + ").");

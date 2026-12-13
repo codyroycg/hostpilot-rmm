@@ -4,7 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 
-/** Restarts instant notifications after a reboot (the periodic job is persisted by Android itself). */
+/** Restarts 1- / 5-minute checking after a reboot (the periodic job is persisted by Android itself). */
 public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context c, Intent intent) {

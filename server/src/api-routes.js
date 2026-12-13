@@ -22,7 +22,7 @@ import { techSend, techRead, conversations, unreadSummary, privacyNotice } from 
 import { getTask, buildTask, baseName, supportsTask } from './task-catalog.js';
 import { normMac, isPrivateV4, wakeOnLan, agentWakeTarget } from './wol.js';
 import { createTransfer, getTransfer, receiveInto, sendFile, removeTransfer } from './transfers.js';
-import { inScope, scopeSql, userScope, userAccess, fleetBlocked, adminLike, visibleIds, visibleRows, agentIdSql, hideTarget, keepTarget, deviceInScope, agentScopeSql, clientSeenSql, requirePerm, permsFor, PERMS, newTotpSecret, verifyTotp, totpUri } from './security.js';
+import { inScope, scopeSql, userScope, userAccess, fleetBlocked, adminLike, visibleIds, visibleRows, agentIdSql, hideTarget, keepTarget, deviceInScope, agentScopeSql, clientSeenSql, recordSql, requirePerm, permsFor, PERMS, newTotpSecret, verifyTotp, totpUri } from './security.js';
 import { sendMail, parseAddresses, mailQuietly } from './mailer.js';
 import { open as vaultOpen } from './vault.js';
 import { wakeAgent } from './jobs.js';
@@ -2059,10 +2059,38 @@ route('POST', '/api/mobile/register', (ctx) => {
   run('INSERT INTO mobile_devices(token_hash, user_id, name, created_at, last_seen) VALUES(?,?,?,?,?)',
     sha256(tok), u.id, install ? `${name} [${install}]` : name, Date.now(), Date.now());
   audit(u.username, 'mobile.register', name);
-  const lastAlert = get('SELECT MAX(id) AS n FROM alerts').n || 0;
-  const lastChat = get('SELECT MAX(id) AS n FROM chat_messages').n || 0;
-  return { token: tok, alerts_after: lastAlert, chat_after: lastChat };
+  // start every feed at "now", so a freshly signed-in phone isn't flooded with old items
+  return { token: tok, role: u.role, username: u.username, ...mobileCursors() };
 });
+
+/** The newest position of every notification feed (what "nothing new yet" looks like); `only` = just that one. */
+const MOBILE_CURSORS = {
+  alerts_after: () => get('SELECT MAX(id) AS n FROM alerts').n || 0,
+  chat_after: () => get('SELECT MAX(id) AS n FROM chat_messages').n || 0,
+  // time cursors: never behind "now" (clocks are the server's own, so the phone's clock doesn't matter)
+  resolved_after: () => Math.max(Date.now(), get("SELECT MAX(resolved_at) AS n FROM alerts WHERE status='resolved'").n || 0),
+  tickets_after: () => get('SELECT MAX(id) AS n FROM tickets').n || 0,
+  comments_after: () => get('SELECT MAX(id) AS n FROM ticket_comments').n || 0,
+  jobs_after: () => Math.max(Date.now(), get('SELECT MAX(finished_at) AS n FROM jobs').n || 0),
+  approvals_after: () => Math.max(Date.now(), get("SELECT MAX(created_at) AS n FROM jobs WHERE status='pending_approval'").n || 0),
+};
+function mobileCursors(only = null) {
+  return Object.fromEntries(Object.entries(MOBILE_CURSORS).filter(([k]) => !only || k === only).map(([k, f]) => [k, f()]));
+}
+
+/**
+ * Optional feed cursor from the query string: null = not asked for (older app versions: that section is left out),
+ * 'latest' = start from now (returns no items, only the current cursor), else a number.
+ */
+function feedCursor(ctx, name) {
+  const v = ctx.query.get(name);
+  if (v == null) return null;
+  if (v === '' || v === 'latest' || Number(v) < 0) return 'latest';
+  return clampInt(v, 0, Number.MAX_SAFE_INTEGER, 0);
+}
+
+// background tasks that aren't "a script or command I ran" (same list as the console's notification bell)
+const MOBILE_JOB_SKIP = "('metrics.live','netconn.watch','gps.watch','terminal.open','files.list','users.list','software.search','proc.list','svc.list','reg.list','fw.list','monitor.check')";
 
 route('DELETE', '/api/mobile/register', (ctx) => {
   const d = mobileDevice(ctx);
@@ -2073,21 +2101,96 @@ route('DELETE', '/api/mobile/register', (ctx) => {
 route('GET', '/api/mobile/notifications', (ctx) => {
   const mu = mobileDevice(ctx);
   const sc = agentScopeSql('a', mu);
-  const alertsAfter = clampInt(ctx.query.get('alerts_after'), 0, Number.MAX_SAFE_INTEGER, 0);
-  const chatAfter = clampInt(ctx.query.get('chat_after'), 0, Number.MAX_SAFE_INTEGER, 0);
-  const alerts = all(`SELECT al.id, al.agent_id, a.hostname, al.severity, al.type, al.message, al.created_at
-                      FROM alerts al JOIN agents a ON a.id=al.agent_id
+  const latest = (k) => mobileCursors(k)[k];
+  // "latest" (or a negative number): start from now; older app versions always send a number
+  const startAt = (k) => { const v = feedCursor(ctx, k); return v === 'latest' ? latest(k) : v ?? 0; };
+  const alertsAfter = startAt('alerts_after');
+  const chatAfter = startAt('chat_after');
+  const alerts = all(`SELECT al.id, al.agent_id, a.hostname, COALESCE(al.client_id, a.client_id) AS client_id, c.name AS client_name,
+                        al.severity, al.type, al.message, al.assigned_to, al.created_at
+                      FROM alerts al JOIN agents a ON a.id=al.agent_id LEFT JOIN clients c ON c.id=COALESCE(al.client_id, a.client_id)
                       WHERE al.id>? AND al.status='open' AND ${sc} ORDER BY al.id LIMIT 20`, alertsAfter);
-  const chat = all(`SELECT m.id, m.agent_id, a.hostname, m.author, m.body, m.created_at
+  const chat = all(`SELECT m.id, m.agent_id, a.hostname, a.client_id, m.author, m.body, m.created_at
                     FROM chat_messages m JOIN agents a ON a.id=m.agent_id
                     WHERE m.id>? AND m.direction='user' AND m.read_at IS NULL AND ${sc} ORDER BY m.id LIMIT 20`, chatAfter);
-  return {
+  const out = {
     alerts, chat,
     alerts_after: Math.max(alertsAfter, ...alerts.map((x) => x.id)),
     chat_after: Math.max(chatAfter, ...chat.map((x) => x.id)),
     open_alerts: get(`SELECT COUNT(*) AS n FROM alerts al JOIN agents a ON a.id=al.agent_id WHERE al.status='open' AND ${sc}`).n,
     unread_chat: get(`SELECT COUNT(*) AS n FROM chat_messages m JOIN agents a ON a.id=m.agent_id WHERE m.direction='user' AND m.read_at IS NULL AND ${sc}`).n,
+    role: mu.role, username: mu.username,
   };
+
+  // alerts that cleared (resolved) since a time cursor
+  const resolvedAfter = feedCursor(ctx, 'resolved_after');
+  if (resolvedAfter === 'latest') { out.resolved = []; out.resolved_after = latest('resolved_after'); }
+  else if (resolvedAfter != null) {
+    out.resolved = all(`SELECT al.id, al.agent_id, a.hostname, COALESCE(al.client_id, a.client_id) AS client_id, c.name AS client_name,
+                          al.severity, al.type, al.message, al.assigned_to, al.resolved_by, al.resolved_at
+                        FROM alerts al JOIN agents a ON a.id=al.agent_id LEFT JOIN clients c ON c.id=COALESCE(al.client_id, a.client_id)
+                        WHERE al.status='resolved' AND al.resolved_at>? AND ${sc} ORDER BY al.resolved_at, al.id LIMIT 30`, resolvedAfter);
+    out.resolved_after = Math.max(resolvedAfter, ...out.resolved.map((x) => x.resolved_at || 0));
+  }
+
+  // new tickets and customer replies, scoped like the console's ticket list
+  const tsc = recordSql('t.client_id', 't.agent_id', mu);
+  const ticketsAfter = feedCursor(ctx, 'tickets_after');
+  if (ticketsAfter === 'latest') { out.tickets = []; out.tickets_after = latest('tickets_after'); }
+  else if (ticketsAfter != null) {
+    out.tickets = all(`SELECT t.id, t.subject, t.status, t.priority, t.source, t.assignee, t.client_id, c.name AS client_name, t.agent_id, a.hostname,
+                         t.created_by, t.created_at, (t.assignee IS NOT NULL AND t.assignee=?) AS assigned_to_me
+                       FROM tickets t LEFT JOIN clients c ON c.id=t.client_id LEFT JOIN agents a ON a.id=t.agent_id
+                       WHERE t.id>? AND COALESCE(t.created_by,'')!=? AND ${tsc} ORDER BY t.id LIMIT 20`, mu.username, ticketsAfter, mu.username)
+      .map((x) => ({ ...x, assigned_to_me: !!x.assigned_to_me }));
+    // move past tickets this user opened / can't see too; when the page is full, continue after its last one
+    out.tickets_after = out.tickets.length === 20 ? out.tickets[19].id : Math.max(ticketsAfter, latest('tickets_after'));
+  }
+  const commentsAfter = feedCursor(ctx, 'comments_after');
+  if (commentsAfter === 'latest') { out.ticket_replies = []; out.comments_after = latest('comments_after'); }
+  else if (commentsAfter != null) {
+    out.ticket_replies = all(`SELECT tc.id, tc.ticket_id, t.subject, t.status, t.priority, t.assignee, t.client_id, c.name AS client_name, t.agent_id, a.hostname,
+                                tc.author, substr(tc.body, 1, 400) AS body, tc.created_at, (t.assignee IS NOT NULL AND t.assignee=?) AS assigned_to_me
+                              FROM ticket_comments tc JOIN tickets t ON t.id=tc.ticket_id LEFT JOIN clients c ON c.id=t.client_id LEFT JOIN agents a ON a.id=t.agent_id
+                              WHERE tc.id>? AND tc.author_kind='contact' AND tc.internal=0 AND ${tsc} ORDER BY tc.id LIMIT 30`, mu.username, commentsAfter)
+      .map((x) => ({ ...x, assigned_to_me: !!x.assigned_to_me }));
+    // skip past comments we don't report (techs' own, internal notes) so the cursor keeps moving
+    out.comments_after = out.ticket_replies.length === 30 ? out.ticket_replies[29].id : Math.max(commentsAfter, latest('comments_after'));
+  }
+
+  // the user's own scripts / commands that finished
+  const jobsAfter = feedCursor(ctx, 'jobs_after');
+  if (jobsAfter === 'latest') { out.jobs = []; out.jobs_after = latest('jobs_after'); }
+  else if (jobsAfter != null) {
+    out.jobs = all(`SELECT j.id, j.name, j.batch_id, j.agent_id, a.hostname, a.client_id, j.status, j.exit_code, j.finished_at
+                    FROM jobs j JOIN agents a ON a.id=j.agent_id
+                    WHERE j.created_by=? AND j.finished_at>? AND j.status NOT IN ('queued','running','pending_approval')
+                      AND COALESCE(j.task,'') NOT IN ${MOBILE_JOB_SKIP} AND COALESCE(j.shell,'')!='_remote' AND ${sc}
+                    ORDER BY j.finished_at, j.id LIMIT 50`, mu.username, jobsAfter);
+    out.jobs_after = Math.max(jobsAfter, ...out.jobs.map((x) => x.finished_at || 0));
+  }
+
+  // admins: high-impact jobs waiting for approval (someone else's requests)
+  const approvalsAfter = feedCursor(ctx, 'approvals_after');
+  if (approvalsAfter === 'latest' || (approvalsAfter != null && mu.role !== 'admin')) {
+    out.approvals = []; out.approvals_after = approvalsAfter === 'latest' ? latest('approvals_after') : approvalsAfter;
+  } else if (approvalsAfter != null) {
+    out.approvals = all(`SELECT j.batch_id, j.name, j.created_by, MIN(j.created_at) AS created_at, MAX(j.created_at) AS last_at, COUNT(*) AS devices,
+                           GROUP_CONCAT(a.hostname, ', ') AS hosts
+                         FROM jobs j JOIN agents a ON a.id=j.agent_id
+                         WHERE j.status='pending_approval' AND j.created_by!=? AND ${sc}
+                         GROUP BY j.batch_id HAVING MAX(j.created_at)>? ORDER BY created_at LIMIT 20`, mu.username, approvalsAfter)
+      .map((x) => ({ ...x, hosts: String(x.hosts || '').split(', ').slice(0, 10) }));
+    out.approvals_after = Math.max(approvalsAfter, ...out.approvals.map((x) => x.last_at || 0));
+    out.pending_approvals = get(`SELECT COUNT(DISTINCT j.batch_id) AS n FROM jobs j JOIN agents a ON a.id=j.agent_id WHERE j.status='pending_approval' AND ${sc}`).n;
+  }
+  return out;
+});
+
+/** Clients this phone's user can see, for the app's client filter. */
+route('GET', '/api/mobile/clients', (ctx) => {
+  const mu = mobileDevice(ctx);
+  return all(`SELECT c.id, c.name FROM clients c WHERE ${clientSeenSql('c.id', mu)} ORDER BY c.name COLLATE NOCASE`);
 });
 
 // Bootstrap the first admin account.

@@ -2,16 +2,20 @@
 <resources>
     <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:colorPrimary">@color/brand</item>
-        <item name="android:colorPrimaryDark">@color/bar</item>
+        <item name="android:colorPrimaryDark">@color/chrome</item>
         <item name="android:colorAccent">@color/brand</item>
-        <item name="android:statusBarColor">@color/bar</item>
+        <item name="android:statusBarColor">@color/chrome</item>
+        <item name="android:navigationBarColor">@color/chrome</item>
         <item name="android:windowBackground">@color/bg</item>
     </style>
 
-    <style name="AppTheme.Settings" parent="android:Theme.Material.Light.DarkActionBar">
-        <item name="android:colorPrimary">@color/bar</item>
-        <item name="android:colorPrimaryDark">@color/bar</item>
+    <!-- native notification settings: always dark, like the console -->
+    <style name="AppTheme.Settings" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">@color/chrome</item>
+        <item name="android:colorPrimaryDark">@color/chrome</item>
         <item name="android:colorAccent">@color/brand</item>
-        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@color/chrome</item>
+        <item name="android:navigationBarColor">@color/chrome</item>
+        <item name="android:windowBackground">@color/chrome</item>
     </style>
 </resources>
