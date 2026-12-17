@@ -226,17 +226,16 @@ The person at the device can block remote access for privacy:
 - **Android:** the **Privacy mode** card in the HostPilot Agent app.
 - **macOS:** not available, as there is no menu-bar app yet.
 
-While it's on, technicians get an error when they open remote control, a screenshot, a terminal or live location tracking, and the device header shows a **🔒 privacy mode** badge. **Admins can still connect.** Each override is written to the audit log (`privacy.override`), and the user gets a chat message from "HostPilot" saying which administrator connected. Turning privacy mode on or off is also audited (`privacy.on` / `privacy.off`). Scripts, inventory, patching and monitoring keep working, because privacy mode is about someone seeing or controlling the screen.
+While it's on, technicians get an error when they open remote control, a screenshot or a terminal, and the device header shows a **🔒 privacy mode** badge. **Admins can still connect.** Each override is written to the audit log (`privacy.override`), and the user gets a chat message from "HostPilot" saying which administrator connected. Turning privacy mode on or off is also audited (`privacy.on` / `privacy.off`). Scripts, inventory, patching and monitoring keep working, because privacy mode is about someone seeing or controlling the screen.
 
-### Live location (GPS)
+### Device location
 
-Every device's **Overview** ends with a **Location** map showing its stored positions. On Windows and Android, **Track live** follows the device:
+Every device's **Overview** ends with a **Location** map:
 
-- **Android:** while live tracking is on, the phone reports a fix about every 30 s (*Settings → `gps_interval`*, 5–300). It stops about 2 minutes after you leave the page, so nothing is tracked while nobody is looking. The app needs location permission ("Allow all the time" for the screen-off case). **Locate** results are stored on the same track.
-- **Windows:** Track live starts a small job that reads the Windows location service (GPS if the computer has one, otherwise Wi-Fi positioning, which is usually within a few hundred metres, or worse on desktops). If Windows gives no position to the SYSTEM account, the job runs in the signed-in user's session instead. *Settings → Privacy → Location* must allow desktop apps. It stops on its own within about a minute of you leaving the page.
-- **Everything else** (Linux, macOS, pfSense, BusyBox) gets an **approximate** position from its public IP address: the city of the ISP, shown dashed in orange.
+- **Android:** each **Locate** result is stored, so the map shows where the phone was when it was located. The app needs location permission ("Allow all the time" to locate a phone whose screen is off).
+- **Everything else** gets an **approximate** position from its public IP address: the city of the ISP, shown dashed in orange.
 
-Positions are kept for 30 days and shown as a track with time ranges (live, hour, day, week, month). The map uses OpenStreetMap tiles, loaded by the browser from `tile.openstreetmap.org` (the CSP allows only that host). For heavy use, put your own tile server or a commercial provider in `MAP_TILE` at the top of the map code in `public/app.js` and in `img-src` in `src/index.js`. Live tracking counts as remote access for privacy mode.
+Positions are kept for 30 days and shown with time ranges (hour, day, week, month). Devices aren't tracked live. The map uses OpenStreetMap tiles, loaded by the browser from `tile.openstreetmap.org` (the CSP allows only that host). For heavy use, put your own tile server or a commercial provider in `MAP_TILE` at the top of the map code in `public/app.js` and in `img-src` in `src/index.js`.
 
 ### Internet provider (ISP)
 

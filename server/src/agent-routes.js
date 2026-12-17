@@ -20,7 +20,7 @@ import { receiveShot } from './screenshots.js';
 import { monitorServicesFor } from './monitors.js';
 import { stampApk } from './apk-config.js';
 import { failRemoteSession } from './remote.js';
-import { agentLocation, samplerPost, tracking, gpsInterval, storeFix } from './gps.js';
+import { agentLocation, storeFix } from './gps.js';
 
 const AGENT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agents');
 
@@ -403,7 +403,7 @@ route('GET', '/api/agent/poll', async (ctx) => {
   if (a.platform === 'android') {
     // the app compares versionCode (a number) to its own to offer an update
     return { jobs, want_inventory: wantInv, version: String(androidMeta.versionCode || ''), version_name: androidMeta.versionName || '', checkin_seconds: s.checkin_seconds,
-      move_to: moveTarget(a) || undefined, privacy: !!a.privacy_mode, track: tracking(a.id) ? gpsInterval() : undefined };
+      move_to: moveTarget(a) || undefined, privacy: !!a.privacy_mode };
   }
   return { jobs, want_inventory: wantInv, version, tray_version: trayVersion, checkin_seconds: s.checkin_seconds,
     chat_token: a.platform === 'windows' ? chatTokenFor(a.id) : undefined, move_to: moveTarget(a) || undefined };
@@ -537,13 +537,9 @@ route('PUT', '/api/screenshot-upload/:id', (ctx) => receiveShot(ctx.params.id, c
 // Live performance samples (token in the URL identifies the session)
 route('POST', '/api/live/:id', async (ctx) => sendText(ctx.res, 200, await liveSample(ctx)), { raw: true });
 
-// ---------- live location ----------
-// Windows sampler (gps.watch): "lat lon acc speed heading" or "none <reason>"; answers "ok" or "stop"
-route('POST', '/api/gps/:id', async (ctx) => {
-  let body = '';
-  for await (const c of ctx.req) { body += c; if (body.length > 2000) break; }
-  return sendText(ctx.res, 200, samplerPost(String(ctx.params.id), ctx.query.get('token'), body));
-}, { raw: true });
+// Live location was removed: a Windows location job still running from an older server is told to stop.
+route('POST', '/api/gps/:id', async (ctx) => sendText(ctx.res, 200, 'stop'), { raw: true });
+
 // ---------- smart watch (Android) ----------
 /** What the phone shows on its paired watch: client, open alerts (newest first), update, maintenance. */
 function watchInfo(a) {

@@ -55,9 +55,9 @@ This file checks HostPilot against a typical RMM evaluation checklist (December 
 | | Item | How |
 |---|---|---|
 | 🆕 | **Blank the user's screen, lock local input** | Remote control toolbar (Windows): **Blank screen** (black overlay the technician can see through; Windows 10 2004+) and **Lock input** (local keyboard and mouse ignored; Ctrl+Alt+Del always works). Both end with the session. |
-| 🆕 ◐ | **User privacy mode** | The user can block remote control, screenshots, terminals and live location from the tray icon (Windows, Linux) or the Android app. Admins can override; each override is audited and the user is told in chat. ✗ No macOS menu-bar app. |
+| 🆕 ◐ | **User privacy mode** | The user can block remote control, screenshots and terminals from the tray icon (Windows, Linux) or the Android app. Admins can override; each override is audited and the user is told in chat. ✗ No macOS menu-bar app. |
 | 🆕 | **Disconnect / reconnect USB devices** | Hardware tab (Windows, Linux): disconnect, reconnect or power-cycle a single USB device for troubleshooting, with warnings for hubs, input devices and network adapters. |
-| 🆕 ◐ | **Live location** | **Location** map on each device's Overview: live GPS track for Android and Windows (location service) while **Track live** is on, 30-day history. Other platforms: approximate place from the public IP. |
+| 🆕 ◐ | **Device location** | **Location** map on each device's Overview: Android **Locate** results with 30-day history; other platforms show the approximate place of the public IP. ✗ No live tracking. |
 | 🆕 ◐ | **Agent status on a smart watch** | Android: the agent's status (connected, last check-in, open alerts, privacy mode, update, battery) as a notification that a paired watch's app forwards, e.g. a Matast T60 with GloryFit. Sent on request (**⌚ Show on watch**, or in the app) or automatically when it changes. ✗ Text only: basic watches can't run a HostPilot app. |
 | ◐ | **Attended support with end-user consent** | Remote control works unattended. The user is told through the tray icon and chat, but ✗ there is no "allow this session?" prompt yet. Android shows a persistent notification with a Stop button. |
 | ✅ | **Unattended access for approved devices and technicians** | Windows and Android remote control. 🆕 Who may use it: per-user permission plus a fleet-wide switch. |

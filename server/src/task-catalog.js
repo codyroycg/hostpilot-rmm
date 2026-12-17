@@ -263,10 +263,6 @@ export const TASKS = {
       macs: need(S(a.macs, 400), 'MAC address'), bcasts: need(S(a.bcasts, 200), 'Broadcast address'), label: S(a.label, 120),
     }),
   },
-  'gps.watch': {
-    internal: true, title: () => 'Live location', timeout: 3600,
-    args: (a) => ({ url: S(a.url), interval: String(Math.max(5, Math.min(300, Math.round(Number(a.interval) || 30)))) }),
-  },
   'metrics.live': { internal: true, title: () => 'Live performance monitor', timeout: 3600, args: (a) => ({ url: S(a.url) }) },
   'netconn.watch': { internal: true, title: () => 'Network connection monitor', timeout: 3600, args: (a) => ({ url: S(a.url) }) },
   'terminal.open': {

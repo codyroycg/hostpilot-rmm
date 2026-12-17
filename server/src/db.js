@@ -316,7 +316,6 @@ export const SETTING_DEFAULTS = {
   role_scan_hours: 24, // how often server roles are detected (0 = only by hand)
   isp_lookup: 1,       // 1 = look up the internet provider of each device's public IP (ipinfo.io); 0 = off
   ipinfo_token: '',    // optional ipinfo.io access token (raises the free lookup limit)
-  gps_interval: 30,    // seconds between location fixes while someone watches a device's live map
   patch_timezone: '',  // IANA zone for patch windows (empty = the server's zone)
   warranty_alert_days: 30, // warn this many days before a device's warranty ends (0 = no warranty alerts)
   portal_enabled: 1,   // end-user self-service portal at /portal

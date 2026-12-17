@@ -239,7 +239,6 @@ public class AgentService extends Service {
         offerUpdate(p.optString("version", ""), p.optString("version_name", ""));
         moveServer(p.optString("move_to", ""));
         if (p.has("privacy")) Prefs.setPrivacy(this, p.optBoolean("privacy"));
-        if (p.optInt("track", 0) > 0) Tracker.request(this, p.optInt("track"));
         if (p.optBoolean("want_inventory")) sendInventory();
         JSONArray jobs = p.optJSONArray("jobs");
         boolean again = false;

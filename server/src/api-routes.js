@@ -5,7 +5,7 @@ import { HttpError, randHex, sha256, hashPassword, verifyPassword, SHELLS, clamp
 import { queueJobs, isPolling, waitForJob } from './jobs.js';
 import { AGENT_VERSIONS, ANDROID_AGENT } from './agent-routes.js';
 import { createRemoteSession } from './remote.js';
-import { readTrack, tracking as gpsTracking } from './gps.js';
+import { readTrack } from './gps.js';
 import { createTerminalSession } from './terminal.js';
 import { startLive, readLive, readLiveNet } from './live.js';
 import { normalizeCidr, presentNetDevice, NET_TYPES } from './netmap.js';
@@ -1713,15 +1713,11 @@ route('PUT', '/api/agents/:id/watch', (ctx) => {
   return { ok: true, auto: on };
 });
 
-// ---------- live location (map) ----------
-// GET /api/agents/:id/gps?since=<ms>&live=1 — the track since `since`; live=1 (the map is open) keeps the device
-// reporting its position every gps_interval seconds (Android app, Windows location service)
+// ---------- location (map) ----------
+// GET /api/agents/:id/gps?since=<ms>: stored positions since `since` (Android Locate) and the public IP's place
 route('GET', '/api/agents/:id/gps', (ctx) => {
-  const u = need(ctx, 'tech');
-  const a = loadAgent(ctx.params.id);
-  const live = ctx.query.get('live') === '1';
-  if (live && a.privacy_mode && !gpsTracking(a.id)) privacyGuard(u, a, 'live location tracking');
-  return readTrack(a, u.username, { since: ctx.query.get('since'), live });
+  need(ctx, 'tech');
+  return readTrack(loadAgent(ctx.params.id), { since: ctx.query.get('since') });
 });
 // ---------- terminal (Linux) ----------
 
